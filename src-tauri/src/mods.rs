@@ -229,6 +229,8 @@ struct ModrinthProjectDetailRaw {
     downloads: u64,
     #[serde(default)]
     categories: Vec<String>,
+    #[serde(default)]
+    loaders: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -511,8 +513,19 @@ pub async fn resolve_modrinth_dependencies(
         return Ok(Vec::new());
     }
     let details: Vec<ModrinthProjectDetailRaw> = resp.json().await?;
+    let loader_lower = loader.trim().to_ascii_lowercase();
     Ok(details
         .into_iter()
+        .filter(|d| {
+            // Skip dependencies whose project metadata declares loaders that exclude the active loader
+            // (e.g. combined [fabric, neoforge] releases listing `kotlin-lang-forge` as required).
+            if !d.loaders.is_empty()
+                && !d.loaders.iter().any(|l| l.eq_ignore_ascii_case(&loader_lower))
+            {
+                return false;
+            }
+            true
+        })
         .map(|d| {
             let category = pick_primary_category(&[], &d.categories);
             let (version_id, version_number, filename, download_url) = dep_ver_meta
@@ -534,6 +547,222 @@ pub async fn resolve_modrinth_dependencies(
             }
         })
         .collect())
+}
+
+fn project_supports_loader(loaders: &[String], loader_lower: &str) -> bool {
+    loaders.is_empty() || loaders.iter().any(|l| l.eq_ignore_ascii_case(loader_lower))
+}
+
+/// Inspects `mods_to_launch` before handing them to `lighty-modsloader`.
+/// Some multi-loader Modrinth releases (e.g. `[fabric, neoforge]`) mistakenly mark
+/// Forge/NeoForge-only libraries (like `kotlin-lang-forge`) as `required` dependencies,
+/// which makes `lighty-modsloader` abort the entire Fabric launch.
+/// Any such mod is downloaded directly into `mods_dir` (reusing an existing valid `.jar`),
+/// its incompatible non-loader dependencies are skipped, and its loader-compatible required
+/// dependencies are kept in the returned launch queue.
+pub async fn resolve_multiloader_dep_bypasses(
+    mods_dir: &Path,
+    mods_to_launch: Vec<(String, Option<String>)>,
+    mc_version: &str,
+    loader: &str,
+) -> (Vec<(String, Option<String>)>, Vec<String>) {
+    if mods_to_launch.is_empty() {
+        return (mods_to_launch, Vec::new());
+    }
+    let Ok(client) = http_client() else {
+        return (mods_to_launch, Vec::new());
+    };
+    let client = Arc::new(client);
+    let sem = Arc::new(Semaphore::new(8));
+    let loader_lower = loader.trim().to_ascii_lowercase();
+    let loaders_json = format!("[\"{loader_lower}\"]");
+    let versions_json = format!("[\"{}\"]", mc_version.trim());
+
+    let mut handles = Vec::with_capacity(mods_to_launch.len());
+    for (idx, (slug, opt_vid)) in mods_to_launch.iter().cloned().enumerate() {
+        let client = Arc::clone(&client);
+        let sem = Arc::clone(&sem);
+        let loaders_json = loaders_json.clone();
+        let versions_json = versions_json.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire().await.ok();
+            let ver: Option<ModrinthVersionRaw> = if let Some(vid) = opt_vid {
+                let url = format!("{MODRINTH_API_BASE}/version/{vid}");
+                match client.get(&url).send().await {
+                    Ok(r) if r.status().is_success() => r.json().await.ok(),
+                    _ => None,
+                }
+            } else {
+                let url = format!("{MODRINTH_API_BASE}/project/{slug}/version");
+                match client
+                    .get(&url)
+                    .query(&[
+                        ("loaders", loaders_json.as_str()),
+                        ("game_versions", versions_json.as_str()),
+                    ])
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => r
+                        .json::<Vec<ModrinthVersionRaw>>()
+                        .await
+                        .ok()
+                        .and_then(|v| v.into_iter().next()),
+                    _ => None,
+                }
+            };
+            (idx, ver)
+        }));
+    }
+
+    let mut resolved_versions: HashMap<usize, ModrinthVersionRaw> = HashMap::new();
+    let mut all_dep_ids: Vec<String> = Vec::new();
+    let mut seen_dep_ids = std::collections::HashSet::<String>::new();
+
+    for h in handles {
+        if let Ok((idx, Some(ver))) = h.await {
+            for dep in &ver.dependencies {
+                if dep.dependency_type == "required"
+                    && let Some(ref pid) = dep.project_id
+                    && seen_dep_ids.insert(pid.clone())
+                {
+                    all_dep_ids.push(pid.clone());
+                }
+            }
+            resolved_versions.insert(idx, ver);
+        }
+    }
+
+    if all_dep_ids.is_empty() {
+        return (mods_to_launch, Vec::new());
+    }
+
+    let mut dep_projects: HashMap<String, ModrinthProjectDetailRaw> = HashMap::new();
+    for chunk in all_dep_ids.chunks(50) {
+        let Ok(ids_json) = serde_json::to_string(chunk) else {
+            continue;
+        };
+        let Ok(resp) = client
+            .get(format!("{MODRINTH_API_BASE}/projects"))
+            .query(&[("ids", ids_json.as_str())])
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        if let Ok(items) = resp.json::<Vec<ModrinthProjectDetailRaw>>().await {
+            for item in items {
+                dep_projects.insert(item.id.clone(), item);
+            }
+        }
+    }
+
+    let existing_slugs: std::collections::HashSet<String> = mods_to_launch
+        .iter()
+        .map(|(s, _)| s.to_ascii_lowercase())
+        .collect();
+    let mut queued_lower = existing_slugs;
+    let mut kept_mods: Vec<(String, Option<String>)> = Vec::new();
+    let mut logs: Vec<String> = Vec::new();
+
+    for (idx, (slug, opt_vid)) in mods_to_launch.into_iter().enumerate() {
+        let Some(ver) = resolved_versions.get(&idx) else {
+            kept_mods.push((slug, opt_vid));
+            continue;
+        };
+
+        let mut incompatible_deps: Vec<String> = Vec::new();
+        let mut compatible_deps: Vec<(String, String)> = Vec::new();
+        for dep in &ver.dependencies {
+            if dep.dependency_type != "required" {
+                continue;
+            }
+            let Some(ref pid) = dep.project_id else {
+                continue;
+            };
+            if let Some(proj) = dep_projects.get(pid) {
+                if !project_supports_loader(&proj.loaders, &loader_lower) {
+                    incompatible_deps.push(proj.slug.clone());
+                } else {
+                    compatible_deps.push((proj.id.clone(), proj.slug.clone()));
+                }
+            }
+        }
+
+        if incompatible_deps.is_empty() {
+            kept_mods.push((slug, opt_vid));
+            continue;
+        }
+
+        // Download this mod directly into `mods_dir` so `lighty-modsloader` won't fail on non-loader deps.
+        let primary = ver
+            .files
+            .iter()
+            .find(|f| f.primary)
+            .or_else(|| ver.files.first());
+        let Some(file) = primary.filter(|f| !f.url.trim().is_empty()) else {
+            kept_mods.push((slug, opt_vid));
+            continue;
+        };
+        if validate_safe_filename(&file.filename).is_err() {
+            kept_mods.push((slug, opt_vid));
+            continue;
+        }
+
+        let target_path = mods_dir.join(&file.filename);
+        let already_valid = std::fs::File::open(&target_path)
+            .ok()
+            .and_then(|f| zip::ZipArchive::new(f).ok())
+            .is_some();
+
+        let installed_ok = if already_valid {
+            true
+        } else {
+            match client.get(&file.url).send().await {
+                Ok(r) if r.status().is_success() => match r.bytes().await {
+                    Ok(bytes) => {
+                        let is_zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).is_ok();
+                        if is_zip && std::fs::create_dir_all(mods_dir).is_ok() {
+                            let tmp_path = mods_dir.join(format!("{}.tmp", file.filename));
+                            if std::fs::write(&tmp_path, &bytes).is_ok() {
+                                std::fs::rename(&tmp_path, &target_path).is_ok()
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    Err(_) => false,
+                },
+                _ => false,
+            }
+        };
+
+        if installed_ok {
+            logs.push(format!(
+                "[Mods] Install langsung '{}' ({}) — melewati dependency non-{loader}: {}",
+                slug,
+                ver.version_number,
+                incompatible_deps.join(", ")
+            ));
+            for (dep_id, dep_slug) in compatible_deps {
+                let id_l = dep_id.to_ascii_lowercase();
+                let slug_l = dep_slug.to_ascii_lowercase();
+                if !queued_lower.contains(&id_l) && !queued_lower.contains(&slug_l) {
+                    queued_lower.insert(slug_l);
+                    kept_mods.push((dep_slug, None));
+                }
+            }
+        } else {
+            kept_mods.push((slug, opt_vid));
+        }
+    }
+
+    (kept_mods, logs)
 }
 
 /// Checks Modrinth for newer compatible versions of each tracked mod `(slug, version_id, version_number, filename)`.
@@ -1507,5 +1736,17 @@ mod tests {
         assert!(mods_dir.join("fabric-api-0.2.0.jar").is_file());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_supports_loader_filters_forge_only_deps() {
+        let forge_only = vec!["forge".to_string(), "neoforge".to_string()];
+        let fabric_multi = vec!["fabric".to_string(), "neoforge".to_string()];
+        let unknown: Vec<String> = Vec::new();
+
+        assert!(!project_supports_loader(&forge_only, "fabric"));
+        assert!(project_supports_loader(&forge_only, "neoforge"));
+        assert!(project_supports_loader(&fabric_multi, "fabric"));
+        assert!(project_supports_loader(&unknown, "fabric"));
     }
 }
