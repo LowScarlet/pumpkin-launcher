@@ -31,7 +31,8 @@ use config::{
 };
 use lighty_launcher::prelude::{AppState, InstanceControl, Loader};
 use mods::{
-    FabricLoaderOption, InstalledModFile, ModCompatInfo, ModrinthSearchItem, ModrinthVersionItem,
+    FabricLoaderOption, InstalledModFile, ModCompatInfo, ModUpdateInfo, ModrinthSearchPage,
+    ModrinthVersionItem, ResolvedModDependency,
 };
 use rust_edition::{RustBinaryStatus, RustReleaseOption, stop_native_process};
 use screenshots::ScreenshotGroup;
@@ -699,10 +700,328 @@ async fn fetch_fabric_loader_versions(mc_version: String) -> Result<Vec<FabricLo
 async fn search_modrinth(
     query: String,
     mc_version: String,
-) -> Result<Vec<ModrinthSearchItem>, String> {
-    mods::search_modrinth_mods(&query, &mc_version, "fabric")
+    category: Option<String>,
+    offset: Option<u32>,
+) -> Result<ModrinthSearchPage, String> {
+    mods::search_modrinth_mods(
+        &query,
+        &mc_version,
+        "fabric",
+        category.as_deref(),
+        offset.unwrap_or(0),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn fetch_mod_categories(
+    slugs: Vec<String>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    mods::fetch_modrinth_categories(&slugs)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn resolve_mod_dependencies(
+    slug: String,
+    mc_version: String,
+) -> Result<Vec<ResolvedModDependency>, String> {
+    mods::resolve_modrinth_dependencies(&slug, &mc_version, "fabric")
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn check_mod_updates(
+    state: State<'_, BackendState>,
+    instance_id: String,
+) -> Result<Vec<ModUpdateInfo>, String> {
+    let (mc_version, tracked) = {
+        let cfg = state.config.lock().map_err(|e| e.to_string())?;
+        let inst = cfg
+            .find_instance(&instance_id)
+            .ok_or_else(|| "Instance tidak ditemukan.".to_string())?;
+        if inst.loader_mode != LoaderMode::Fabric {
+            return Ok(Vec::new());
+        }
+        let items: Vec<(String, Option<String>, Option<String>, Option<String>)> = inst
+            .default_mods
+            .iter()
+            .chain(&inst.extra_modrinth_mods)
+            .map(|m| {
+                (
+                    m.slug.clone(),
+                    m.version_id.clone(),
+                    m.version_number.clone(),
+                    m.filename.clone(),
+                )
+            })
+            .collect();
+        (inst.minecraft_version.clone(), items)
+    };
+    let mods_dir = LauncherConfig::instance_mods_dir(&instance_id);
+    mods::check_modrinth_updates(&mods_dir, &tracked, &mc_version, "fabric")
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn update_instance_mods(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    instance_id: String,
+    slugs: Vec<String>,
+) -> Result<LauncherConfig, String> {
+    let (mc_version, tracked) = {
+        let cfg = state.config.lock().map_err(|e| e.to_string())?;
+        let inst = cfg
+            .find_instance(&instance_id)
+            .ok_or_else(|| "Instance tidak ditemukan.".to_string())?;
+        let want: std::collections::HashSet<&str> = slugs.iter().map(|s| s.as_str()).collect();
+        let items: Vec<(String, Option<String>, Option<String>, Option<String>, bool)> = inst
+            .default_mods
+            .iter()
+            .chain(&inst.extra_modrinth_mods)
+            .filter(|m| want.is_empty() || want.contains(m.slug.as_str()))
+            .map(|m| {
+                (
+                    m.slug.clone(),
+                    m.version_id.clone(),
+                    m.version_number.clone(),
+                    m.filename.clone(),
+                    m.enabled,
+                )
+            })
+            .collect();
+        (inst.minecraft_version.clone(), items)
+    };
+
+    let mods_dir = LauncherConfig::instance_mods_dir(&instance_id);
+    let check_input: Vec<(String, Option<String>, Option<String>, Option<String>)> = tracked
+        .iter()
+        .map(|(s, vid, vnum, fname, _)| (s.clone(), vid.clone(), vnum.clone(), fname.clone()))
+        .collect();
+    let updates = mods::check_modrinth_updates(&mods_dir, &check_input, &mc_version, "fabric")
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut applied: Vec<(ModUpdateInfo, Option<String>)> = Vec::new();
+    for info in updates.into_iter().filter(|u| u.has_update) {
+        let enabled = tracked
+            .iter()
+            .find(|(s, _, _, _, _)| s == &info.slug)
+            .map(|(_, _, _, _, e)| *e)
+            .unwrap_or(true);
+        let backed_up = mods::apply_mod_update(
+            &mods_dir,
+            info.installed_filename.as_deref(),
+            &info.latest_download_url,
+            &info.latest_filename,
+            enabled,
+        )
+        .await
+        .map_err(|e| format!("Gagal update '{}': {e}", info.slug))?;
+        applied.push((info, backed_up));
+    }
+
+    let updated_cfg = {
+        let mut cfg = state.config.lock().map_err(|e| e.to_string())?;
+        if let Some(inst) = cfg.instances.iter_mut().find(|i| i.id == instance_id) {
+            for (info, backed_up) in &applied {
+                for item in inst
+                    .default_mods
+                    .iter_mut()
+                    .chain(inst.extra_modrinth_mods.iter_mut())
+                {
+                    if item.slug == info.slug {
+                        item.previous_version_id = info
+                            .current_version_id
+                            .clone()
+                            .or_else(|| item.version_id.clone());
+                        item.previous_version_number = info
+                            .current_version_number
+                            .clone()
+                            .or_else(|| item.version_number.clone());
+                        item.previous_filename = backed_up.clone().or_else(|| {
+                            info.installed_filename
+                                .as_deref()
+                                .map(|f| f.strip_suffix(".disabled").unwrap_or(f).to_string())
+                        });
+                        item.version_id = Some(info.latest_version_id.clone());
+                        item.version_number = Some(info.latest_version_number.clone());
+                        item.filename = Some(info.latest_filename.clone());
+                    }
+                }
+            }
+        }
+        cfg.normalize();
+        cfg.save().map_err(|e| e.to_string())?;
+        let cloned = cfg.clone();
+        let _ = app.emit(EVENT_CONFIG, &cloned);
+        cloned
+    };
+
+    if !applied.is_empty() {
+        let names: Vec<String> = applied
+            .iter()
+            .map(|(info, _)| format!("{} ({})", info.slug, info.latest_version_number))
+            .collect();
+        if let Ok(mut inner) = state.inner.lock() {
+            inner.push_log(format!(
+                "[Mods] Berhasil update {} mod: {}",
+                names.len(),
+                names.join(", ")
+            ));
+        }
+        state.emit_snapshot(&app);
+    }
+
+    Ok(updated_cfg)
+}
+
+#[tauri::command]
+async fn rollback_instance_mods(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    instance_id: String,
+    slugs: Vec<String>,
+) -> Result<LauncherConfig, String> {
+    let targets: Vec<(
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        bool,
+    )> = {
+        let cfg = state.config.lock().map_err(|e| e.to_string())?;
+        let inst = cfg
+            .find_instance(&instance_id)
+            .ok_or_else(|| "Instance tidak ditemukan.".to_string())?;
+        let want: std::collections::HashSet<&str> = slugs.iter().map(|s| s.as_str()).collect();
+        inst.default_mods
+            .iter()
+            .chain(&inst.extra_modrinth_mods)
+            .filter(|m| {
+                (want.is_empty() || want.contains(m.slug.as_str()))
+                    && (m.previous_filename.is_some() || m.previous_version_id.is_some())
+            })
+            .map(|m| {
+                (
+                    m.slug.clone(),
+                    m.filename.clone(),
+                    m.previous_filename.clone(),
+                    m.previous_version_id.clone(),
+                    m.previous_version_number.clone(),
+                    m.enabled,
+                )
+            })
+            .collect()
+    };
+
+    if targets.is_empty() {
+        return Err("Tidak ada mod dengan versi sebelumnya untuk dikembalikan.".to_string());
+    }
+
+    let mods_dir = LauncherConfig::instance_mods_dir(&instance_id);
+    let mut rolled_back: Vec<(String, String)> = Vec::new();
+    for (slug, cur_file, prev_file, prev_id, _, enabled) in &targets {
+        let restored_name = mods::rollback_mod_file(
+            &mods_dir,
+            slug,
+            cur_file.as_deref(),
+            prev_file.as_deref(),
+            prev_id.as_deref(),
+            *enabled,
+        )
+        .await
+        .map_err(|e| format!("Gagal mengembalikan '{slug}': {e}"))?;
+        let clean = restored_name
+            .strip_suffix(".disabled")
+            .unwrap_or(&restored_name)
+            .to_string();
+        rolled_back.push((slug.clone(), clean));
+    }
+
+    let updated_cfg = {
+        let mut cfg = state.config.lock().map_err(|e| e.to_string())?;
+        if let Some(inst) = cfg.instances.iter_mut().find(|i| i.id == instance_id) {
+            for (slug, restored_clean) in &rolled_back {
+                for item in inst
+                    .default_mods
+                    .iter_mut()
+                    .chain(inst.extra_modrinth_mods.iter_mut())
+                {
+                    if item.slug == *slug {
+                        item.version_id = item.previous_version_id.take();
+                        item.version_number = item.previous_version_number.take();
+                        item.previous_filename = None;
+                        item.filename = Some(restored_clean.clone());
+                    }
+                }
+            }
+        }
+        cfg.normalize();
+        cfg.save().map_err(|e| e.to_string())?;
+        let cloned = cfg.clone();
+        let _ = app.emit(EVENT_CONFIG, &cloned);
+        cloned
+    };
+
+    let names: Vec<String> = rolled_back.iter().map(|(s, _)| s.clone()).collect();
+    if let Ok(mut inner) = state.inner.lock() {
+        inner.push_log(format!(
+            "[Mods] Mengembalikan {} mod ke versi sebelum update: {}",
+            names.len(),
+            names.join(", ")
+        ));
+    }
+    state.emit_snapshot(&app);
+    Ok(updated_cfg)
+}
+
+#[tauri::command]
+fn get_downloads_dir(app: AppHandle) -> Result<String, String> {
+    let dir = app
+        .path()
+        .download_dir()
+        .map_err(|e| format!("Tidak dapat menemukan folder Downloads: {e}"))?;
+    Ok(dir.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn open_downloads_folder(app: AppHandle) -> Result<(), String> {
+    let dir = app
+        .path()
+        .download_dir()
+        .map_err(|e| format!("Tidak dapat menemukan folder Downloads: {e}"))?;
+    open_path(&dir);
+    Ok(())
+}
+
+#[tauri::command]
+fn import_mod_from_downloads(
+    app: AppHandle,
+    instance_id: String,
+    slug: String,
+    expected_filename: Option<String>,
+    enable: Option<bool>,
+) -> Result<Option<String>, String> {
+    let downloads_dir = app
+        .path()
+        .download_dir()
+        .map_err(|e| format!("Tidak dapat menemukan folder Downloads: {e}"))?;
+    let mods_dir = LauncherConfig::instance_mods_dir(&instance_id);
+    mods::import_dependency_from_downloads(
+        &downloads_dir,
+        &mods_dir,
+        &slug,
+        expected_filename.as_deref(),
+        enable.unwrap_or(true),
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1606,7 +1925,15 @@ pub fn run() {
             fetch_minecraft_versions,
             fetch_fabric_loader_versions,
             search_modrinth,
+            fetch_mod_categories,
+            resolve_mod_dependencies,
             check_mods_compat,
+            check_mod_updates,
+            update_instance_mods,
+            rollback_instance_mods,
+            get_downloads_dir,
+            open_downloads_folder,
+            import_mod_from_downloads,
             fetch_modrinth_versions,
             cleanup_mod_files,
             list_installed_mods,

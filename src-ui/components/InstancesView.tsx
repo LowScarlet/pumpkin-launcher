@@ -154,6 +154,7 @@ export function InstancesView({
           onOpenModsForInstance(id);
         }}
         onUpdateInstance={onUpdateInstance}
+        onConfigReplaced={onConfigReplaced}
         onBack={() => onOpenModsForInstance(null)}
         onLaunchInstance={onLaunchInstance}
       />

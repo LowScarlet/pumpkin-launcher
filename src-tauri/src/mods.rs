@@ -29,6 +29,14 @@ pub struct ModrinthSearchItem {
     pub icon_url: Option<String>,
     pub downloads: u64,
     pub author: String,
+    #[serde(default)]
+    pub category: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModrinthSearchPage {
+    pub hits: Vec<ModrinthSearchItem>,
+    pub total_hits: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +68,45 @@ pub struct InstalledModFile {
     pub filename: String,
     pub enabled: bool,
     pub size_bytes: u64,
+    #[serde(default)]
+    pub icon_data_url: Option<String>,
+    #[serde(default)]
+    pub mod_id: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModUpdateInfo {
+    pub slug: String,
+    pub installed_filename: Option<String>,
+    pub current_version_id: Option<String>,
+    pub current_version_number: Option<String>,
+    pub latest_version_id: String,
+    pub latest_version_number: String,
+    pub latest_filename: String,
+    pub latest_download_url: String,
+    pub has_update: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedModDependency {
+    pub project_id: String,
+    pub slug: String,
+    pub title: String,
+    pub description: String,
+    pub icon_url: Option<String>,
+    pub downloads: u64,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub version_id: Option<String>,
+    #[serde(default)]
+    pub version_number: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub download_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -88,6 +135,8 @@ struct FabricLoaderMeta {
 #[derive(Debug, Deserialize)]
 struct ModrinthSearchResponse {
     hits: Vec<ModrinthSearchHitRaw>,
+    #[serde(default)]
+    total_hits: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,6 +148,63 @@ struct ModrinthSearchHitRaw {
     icon_url: Option<String>,
     downloads: u64,
     author: String,
+    #[serde(default)]
+    display_categories: Vec<String>,
+    #[serde(default)]
+    categories: Vec<String>,
+}
+
+const LOADER_OR_PLATFORM_TAGS: &[&str] = &[
+    "fabric",
+    "forge",
+    "neoforge",
+    "quilt",
+    "liteloader",
+    "modloader",
+    "rift",
+    "datapack",
+    "minecraft",
+    "bukkit",
+    "spigot",
+    "paper",
+    "purpur",
+    "folia",
+    "velocity",
+    "bungeecord",
+    "waterfall",
+    "sponge",
+    "risugami",
+    "babric",
+    "bta-babric",
+    "java-agent",
+    "legacy-fabric",
+    "ornithe",
+    "niloader",
+];
+
+fn format_category_label(raw: &str) -> String {
+    raw.trim()
+        .split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn pick_primary_category(display_categories: &[String], all_categories: &[String]) -> Option<String> {
+    let pick_from = |list: &[String]| {
+        list.iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .find(|s| !s.is_empty() && !LOADER_OR_PLATFORM_TAGS.contains(&s.as_str()))
+            .map(|s| format_category_label(&s))
+    };
+    pick_from(display_categories).or_else(|| pick_from(all_categories))
 }
 
 #[derive(Debug, Deserialize)]
@@ -108,6 +214,27 @@ struct ModrinthProjectSummaryRaw {
     #[serde(default)]
     slug: String,
     icon_url: Option<String>,
+    #[serde(default)]
+    categories: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModrinthProjectDetailRaw {
+    id: String,
+    slug: String,
+    title: String,
+    description: String,
+    icon_url: Option<String>,
+    #[serde(default)]
+    downloads: u64,
+    #[serde(default)]
+    categories: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModrinthDependencyRaw {
+    project_id: Option<String>,
+    dependency_type: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -127,11 +254,15 @@ struct ModrinthVersionRaw {
     #[serde(default)]
     downloads: u64,
     files: Vec<ModrinthFileRaw>,
+    #[serde(default)]
+    dependencies: Vec<ModrinthDependencyRaw>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ModrinthFileRaw {
     filename: String,
+    #[serde(default)]
+    url: String,
     #[serde(default)]
     primary: bool,
     #[serde(default)]
@@ -185,18 +316,27 @@ pub async fn fetch_fabric_versions(mc_version: &str) -> anyhow::Result<Vec<Fabri
     Ok(out)
 }
 
-/// Searches Modrinth for Fabric mods compatible with `mc_version`.
+/// Searches Modrinth for mods compatible with `mc_version`, `loader`, and optional `category`, supporting `offset` pagination.
 pub async fn search_modrinth_mods(
     query: &str,
     mc_version: &str,
     loader: &str,
-) -> anyhow::Result<Vec<ModrinthSearchItem>> {
+    category: Option<&str>,
+    offset: u32,
+) -> anyhow::Result<ModrinthSearchPage> {
     let mc = mc_version.trim();
-    let facets = if mc.is_empty() {
-        format!("[[\"project_type:mod\"],[\"categories:{loader}\"]]")
-    } else {
-        format!("[[\"project_type:mod\"],[\"categories:{loader}\"],[\"versions:{mc}\"]]")
-    };
+    let mut facet_parts = vec![
+        "[\"project_type:mod\"]".to_string(),
+        format!("[\"categories:{loader}\"]"),
+    ];
+    if let Some(cat) = category.map(str::trim).filter(|c| !c.is_empty() && *c != "all") {
+        facet_parts.push(format!("[\"categories:{cat}\"]"));
+    }
+    if !mc.is_empty() {
+        facet_parts.push(format!("[\"versions:{mc}\"]"));
+    }
+    let facets = format!("[{}]", facet_parts.join(","));
+    let offset_str = offset.to_string();
 
     let resp = http_client()?
         .get(format!("{MODRINTH_API_BASE}/search"))
@@ -204,6 +344,7 @@ pub async fn search_modrinth_mods(
             ("query", query.trim()),
             ("facets", facets.as_str()),
             ("limit", "24"),
+            ("offset", offset_str.as_str()),
             ("index", "downloads"),
         ])
         .send()
@@ -214,19 +355,572 @@ pub async fn search_modrinth_mods(
     }
 
     let parsed: ModrinthSearchResponse = resp.json().await?;
-    Ok(parsed
+    let hits = parsed
         .hits
         .into_iter()
-        .map(|h| ModrinthSearchItem {
-            project_id: h.project_id,
-            slug: h.slug,
-            title: h.title,
-            description: h.description,
-            icon_url: h.icon_url,
-            downloads: h.downloads,
-            author: h.author,
+        .map(|h| {
+            let category = pick_primary_category(&h.display_categories, &h.categories);
+            ModrinthSearchItem {
+                project_id: h.project_id,
+                slug: h.slug,
+                title: h.title,
+                description: h.description,
+                icon_url: h.icon_url,
+                downloads: h.downloads,
+                author: h.author,
+                category,
+            }
+        })
+        .collect();
+    Ok(ModrinthSearchPage {
+        hits,
+        total_hits: parsed.total_hits,
+    })
+}
+
+/// Batch-fetches primary Modrinth category labels for a list of project slugs via `/v2/projects?ids=[...]`.
+pub async fn fetch_modrinth_categories(slugs: &[String]) -> anyhow::Result<HashMap<String, String>> {
+    let clean: Vec<String> = slugs
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let client = http_client()?;
+    let mut map = HashMap::new();
+    for chunk in clean.chunks(50) {
+        let ids_json = serde_json::to_string(chunk)?;
+        let resp = client
+            .get(format!("{MODRINTH_API_BASE}/projects"))
+            .query(&[("ids", ids_json.as_str())])
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Modrinth projects HTTP {}", resp.status());
+        }
+        let items: Vec<ModrinthProjectSummaryRaw> = resp.json().await?;
+        for item in items {
+            if let Some(cat) = pick_primary_category(&[], &item.categories)
+                && !item.slug.is_empty()
+            {
+                map.insert(item.slug, cat);
+            }
+        }
+    }
+    Ok(map)
+}
+
+/// Resolves transitive `required` Modrinth dependencies for `slug` on (`mc_version`, `loader`),
+/// including direct version download metadata for manual download support.
+pub async fn resolve_modrinth_dependencies(
+    slug: &str,
+    mc_version: &str,
+    loader: &str,
+) -> anyhow::Result<Vec<ResolvedModDependency>> {
+    let client = http_client()?;
+    let loaders_json = format!("[\"{loader}\"]");
+    let versions_json = format!("[\"{}\"]", mc_version.trim());
+
+    let mut visited = std::collections::HashSet::<String>::new();
+    visited.insert(slug.trim().to_string());
+    let mut queue = std::collections::VecDeque::<String>::new();
+    queue.push_back(slug.trim().to_string());
+    let mut dep_ids = Vec::<String>::new();
+    let mut dep_ver_meta: HashMap<
+        String,
+        (Option<String>, Option<String>, Option<String>, Option<String>),
+    > = HashMap::new();
+
+    while let Some(current) = queue.pop_front() {
+        if dep_ids.len() >= 15 && current != slug.trim() {
+            continue;
+        }
+        let url = format!("{MODRINTH_API_BASE}/project/{current}/version");
+        let Ok(resp) = client
+            .get(&url)
+            .query(&[
+                ("loaders", loaders_json.as_str()),
+                ("game_versions", versions_json.as_str()),
+            ])
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(versions) = resp.json::<Vec<ModrinthVersionRaw>>().await else {
+            continue;
+        };
+        let Some(first) = versions.into_iter().next() else {
+            continue;
+        };
+
+        if current != slug.trim() {
+            let primary = first
+                .files
+                .iter()
+                .find(|f| f.primary)
+                .or_else(|| first.files.first());
+            dep_ver_meta.insert(
+                current.clone(),
+                (
+                    Some(first.id.clone()),
+                    Some(first.version_number.clone()),
+                    primary.map(|f| f.filename.clone()),
+                    primary
+                        .map(|f| f.url.clone())
+                        .filter(|u| !u.trim().is_empty()),
+                ),
+            );
+        }
+
+        if dep_ids.len() >= 15 {
+            continue;
+        }
+        for dep in first.dependencies {
+            if dep.dependency_type != "required" {
+                continue;
+            }
+            if let Some(pid) = dep.project_id
+                && visited.insert(pid.clone())
+            {
+                dep_ids.push(pid.clone());
+                queue.push_back(pid);
+                if dep_ids.len() >= 15 {
+                    break;
+                }
+            }
+        }
+    }
+
+    if dep_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let ids_json = serde_json::to_string(&dep_ids)?;
+    let resp = client
+        .get(format!("{MODRINTH_API_BASE}/projects"))
+        .query(&[("ids", ids_json.as_str())])
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        return Ok(Vec::new());
+    }
+    let details: Vec<ModrinthProjectDetailRaw> = resp.json().await?;
+    Ok(details
+        .into_iter()
+        .map(|d| {
+            let category = pick_primary_category(&[], &d.categories);
+            let (version_id, version_number, filename, download_url) = dep_ver_meta
+                .remove(&d.id)
+                .or_else(|| dep_ver_meta.remove(&d.slug))
+                .unwrap_or((None, None, None, None));
+            ResolvedModDependency {
+                project_id: d.id,
+                slug: d.slug,
+                title: d.title,
+                description: d.description,
+                icon_url: d.icon_url,
+                downloads: d.downloads,
+                category,
+                version_id,
+                version_number,
+                filename,
+                download_url,
+            }
         })
         .collect())
+}
+
+/// Checks Modrinth for newer compatible versions of each tracked mod `(slug, version_id, version_number, filename)`.
+pub async fn check_modrinth_updates(
+    mods_dir: &Path,
+    items: &[(String, Option<String>, Option<String>, Option<String>)],
+    mc_version: &str,
+    loader: &str,
+) -> anyhow::Result<Vec<ModUpdateInfo>> {
+    let client = Arc::new(http_client()?);
+    let sem = Arc::new(Semaphore::new(6));
+    let loaders_json = format!("[\"{loader}\"]");
+    let versions_json = format!("[\"{}\"]", mc_version.trim());
+
+    let disk_files: Vec<String> = std::fs::read_dir(mods_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".jar") || n.ends_with(".jar.disabled"))
+        .collect();
+    let disk_files = Arc::new(disk_files);
+
+    let mut handles = Vec::with_capacity(items.len());
+    for (slug, pinned_id, pinned_num, tracked_filename) in items.iter().cloned() {
+        let client = Arc::clone(&client);
+        let sem = Arc::clone(&sem);
+        let disk_files = Arc::clone(&disk_files);
+        let loaders_json = loaders_json.clone();
+        let versions_json = versions_json.clone();
+
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire().await.ok();
+            let url = format!("{MODRINTH_API_BASE}/project/{slug}/version");
+            let resp = client
+                .get(&url)
+                .query(&[
+                    ("loaders", loaders_json.as_str()),
+                    ("game_versions", versions_json.as_str()),
+                ])
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let versions = resp.json::<Vec<ModrinthVersionRaw>>().await.ok()?;
+            let latest = versions.first()?;
+            let latest_file = latest
+                .files
+                .iter()
+                .find(|f| f.primary)
+                .or_else(|| latest.files.first())?;
+            if latest_file.url.is_empty() {
+                return None;
+            }
+
+            let mut matched_filename: Option<String> = None;
+            let mut current_id = pinned_id.clone();
+            let mut current_num = pinned_num.clone();
+
+            if let Some(ref tracked_name) = tracked_filename {
+                let clean_tracked = tracked_name
+                    .strip_suffix(".disabled")
+                    .unwrap_or(tracked_name)
+                    .to_ascii_lowercase();
+                matched_filename = disk_files
+                    .iter()
+                    .find(|n| {
+                        let clean = n.strip_suffix(".disabled").unwrap_or(n).to_ascii_lowercase();
+                        clean == clean_tracked
+                    })
+                    .cloned();
+            }
+
+            for disk_name in disk_files.iter() {
+                let clean_disk = disk_name.strip_suffix(".disabled").unwrap_or(disk_name);
+                if let Some(found_ver) = versions
+                    .iter()
+                    .find(|v| v.files.iter().any(|f| f.filename == clean_disk))
+                {
+                    if matched_filename.is_none() {
+                        matched_filename = Some(disk_name.clone());
+                    }
+                    if current_id.is_none() {
+                        current_id = Some(found_ver.id.clone());
+                    }
+                    if current_num.is_none() {
+                        current_num = Some(found_ver.version_number.clone());
+                    }
+                    break;
+                }
+            }
+            if matched_filename.is_none() {
+                matched_filename = disk_files
+                    .iter()
+                    .find(|n| matches_mod_slug(&n.to_lowercase(), &slug))
+                    .cloned();
+            }
+
+            let has_update = if let Some(ref cur_id) = current_id {
+                cur_id != &latest.id
+            } else if let Some(ref cur_num) = current_num {
+                cur_num != &latest.version_number
+            } else {
+                false
+            };
+
+            Some(ModUpdateInfo {
+                slug,
+                installed_filename: matched_filename,
+                current_version_id: current_id,
+                current_version_number: current_num,
+                latest_version_id: latest.id.clone(),
+                latest_version_number: latest.version_number.clone(),
+                latest_filename: latest_file.filename.clone(),
+                latest_download_url: latest_file.url.clone(),
+                has_update,
+            })
+        }));
+    }
+
+    let mut out = Vec::new();
+    for h in handles {
+        if let Ok(Some(info)) = h.await {
+            out.push(info);
+        }
+    }
+    Ok(out)
+}
+
+/// Backs up the existing mod `.jar` (if present) into `mods/.backup/` and downloads the updated `.jar`.
+/// Returns the backed-up clean `.jar` filename if an existing file was backed up.
+pub async fn apply_mod_update(
+    mods_dir: &Path,
+    current_filename: Option<&str>,
+    download_url: &str,
+    new_filename: &str,
+    enabled: bool,
+) -> anyhow::Result<Option<String>> {
+    validate_safe_filename(new_filename)?;
+    std::fs::create_dir_all(mods_dir)?;
+
+    let bytes = http_client()?
+        .get(download_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    {
+        let cursor = std::io::Cursor::new(&bytes);
+        zip::ZipArchive::new(cursor)
+            .map_err(|_| anyhow::anyhow!("File mod yang diunduh bukan arsip .jar yang valid."))?;
+    }
+
+    let mut backed_up_name: Option<String> = None;
+    if let Some(cur) = current_filename {
+        validate_safe_filename(cur)?;
+        let cur_path = mods_dir.join(cur);
+        if cur_path.is_file() {
+            let backup_dir = mods_dir.join(".backup");
+            std::fs::create_dir_all(&backup_dir)?;
+            let clean_cur = cur.strip_suffix(".disabled").unwrap_or(cur);
+            let backup_path = backup_dir.join(clean_cur);
+            std::fs::copy(&cur_path, &backup_path)?;
+            backed_up_name = Some(clean_cur.to_string());
+        }
+    }
+
+    let target_name = if enabled {
+        new_filename.to_string()
+    } else {
+        format!("{new_filename}.disabled")
+    };
+    let target_path = mods_dir.join(&target_name);
+    let tmp_path = mods_dir.join(format!("{target_name}.tmp"));
+    std::fs::write(&tmp_path, &bytes)?;
+    std::fs::rename(&tmp_path, &target_path)?;
+
+    if let Some(cur) = current_filename
+        && cur != target_name
+    {
+        let old_path = mods_dir.join(cur);
+        if old_path.is_file() {
+            let _ = std::fs::remove_file(old_path);
+        }
+    }
+
+    Ok(backed_up_name)
+}
+
+/// Restores a mod to its previous version from `mods/.backup/` (offline-capable) or by fetching `previous_version_id`.
+pub async fn rollback_mod_file(
+    mods_dir: &Path,
+    slug: &str,
+    current_filename: Option<&str>,
+    previous_filename: Option<&str>,
+    previous_version_id: Option<&str>,
+    enabled: bool,
+) -> anyhow::Result<String> {
+    std::fs::create_dir_all(mods_dir)?;
+
+    if let Some(cur) = current_filename {
+        let base = cur.trim().strip_suffix(".disabled").unwrap_or(cur.trim());
+        if !base.is_empty() && validate_safe_filename(base).is_ok() {
+            for candidate in [base.to_string(), format!("{base}.disabled")] {
+                let p = mods_dir.join(&candidate);
+                if p.is_file() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(mods_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if (name.ends_with(".jar") || name.ends_with(".jar.disabled"))
+                && matches_mod_slug(&name.to_lowercase(), slug)
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    if let Some(prev_name) = previous_filename {
+        validate_safe_filename(prev_name)?;
+        let backup_path = mods_dir.join(".backup").join(prev_name);
+        if backup_path.is_file() {
+            let dst_name = if enabled {
+                prev_name.to_string()
+            } else {
+                format!("{prev_name}.disabled")
+            };
+            let dst_path = mods_dir.join(&dst_name);
+            std::fs::copy(&backup_path, &dst_path)?;
+            return Ok(dst_name);
+        }
+    }
+
+    let Some(ver_id) = previous_version_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        anyhow::bail!("Backup lokal maupun ID versi sebelumnya tidak ditemukan untuk '{slug}'.");
+    };
+    let url = format!("{MODRINTH_API_BASE}/version/{ver_id}");
+    let ver: ModrinthVersionRaw = http_client()?
+        .get(&url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let file = ver
+        .files
+        .iter()
+        .find(|f| f.primary)
+        .or_else(|| ver.files.first())
+        .ok_or_else(|| anyhow::anyhow!("File Modrinth untuk versi '{ver_id}' tidak ditemukan."))?;
+    validate_safe_filename(&file.filename)?;
+
+    let bytes = http_client()?
+        .get(&file.url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    {
+        let cursor = std::io::Cursor::new(&bytes);
+        zip::ZipArchive::new(cursor)
+            .map_err(|_| anyhow::anyhow!("File rollback bukan arsip .jar yang valid."))?;
+    }
+    let dst_name = if enabled {
+        file.filename.clone()
+    } else {
+        format!("{}.disabled", file.filename)
+    };
+    std::fs::write(mods_dir.join(&dst_name), &bytes)?;
+    Ok(dst_name)
+}
+
+/// Scans `downloads_dir` for a finished, valid `.jar` matching `expected_filename` or `slug` / `mod_id`,
+/// then moves it into `mods_dir` (copy+delete fallback for cross-drive moves).
+/// Returns `Ok(Some(dest_filename))` when imported, or `Ok(None)` when not present yet.
+pub fn import_dependency_from_downloads(
+    downloads_dir: &Path,
+    mods_dir: &Path,
+    slug: &str,
+    expected_filename: Option<&str>,
+    enable: bool,
+) -> anyhow::Result<Option<String>> {
+    if !downloads_dir.exists() {
+        return Ok(None);
+    }
+
+    let expected_lower = expected_filename
+        .map(|s| {
+            s.trim()
+                .strip_suffix(".disabled")
+                .unwrap_or(s.trim())
+                .to_ascii_lowercase()
+        })
+        .filter(|s| !s.is_empty());
+    let slug_norm = slug
+        .to_ascii_lowercase()
+        .replace(|c: char| !c.is_ascii_alphanumeric(), "");
+
+    let mut exact_match: Option<(std::path::PathBuf, String)> = None;
+    let mut fuzzy_match: Option<(std::path::PathBuf, String)> = None;
+
+    for entry in std::fs::read_dir(downloads_dir)?.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let lower = name.to_ascii_lowercase();
+        if !lower.ends_with(".jar") {
+            continue;
+        }
+        if validate_safe_filename(&name).is_err() {
+            continue;
+        }
+
+        if let Some(ref exp) = expected_lower
+            && lower == *exp
+        {
+            exact_match = Some((path, name));
+            break;
+        }
+
+        if fuzzy_match.is_none() {
+            let matches_prefix = matches_mod_slug(&lower, slug)
+                && !lower.starts_with(&format!("{}-extra", slug.to_ascii_lowercase()))
+                && !lower.starts_with(&format!("{}_extra", slug.to_ascii_lowercase()));
+            if matches_prefix {
+                fuzzy_match = Some((path, name));
+            } else if !slug_norm.is_empty() {
+                let meta = extract_jar_metadata(&path);
+                if let Some(id) = meta.mod_id {
+                    let id_norm = id
+                        .to_ascii_lowercase()
+                        .replace(|c: char| !c.is_ascii_alphanumeric(), "");
+                    if !id_norm.is_empty() && id_norm == slug_norm {
+                        fuzzy_match = Some((path, name));
+                    }
+                }
+            }
+        }
+    }
+
+    let Some((src_path, src_name)) = exact_match.or(fuzzy_match) else {
+        return Ok(None);
+    };
+
+    // Verify archive integrity so partially downloaded files are never imported prematurely.
+    let valid_zip = std::fs::File::open(&src_path)
+        .ok()
+        .and_then(|f| zip::ZipArchive::new(f).ok())
+        .is_some();
+    if !valid_zip {
+        return Ok(None);
+    }
+
+    std::fs::create_dir_all(mods_dir)?;
+    let dst_name = if enable {
+        src_name.clone()
+    } else {
+        format!("{src_name}.disabled")
+    };
+    let dst_path = mods_dir.join(&dst_name);
+    if dst_path.exists() {
+        let _ = std::fs::remove_file(&dst_path);
+    }
+    if std::fs::rename(&src_path, &dst_path).is_err() {
+        std::fs::copy(&src_path, &dst_path)?;
+        let _ = std::fs::remove_file(&src_path);
+    }
+    Ok(Some(dst_name))
 }
 
 /// Batch-fetches Modrinth project icon URLs for multiple slugs in a single API call.
@@ -412,6 +1106,159 @@ pub async fn check_modrinth_compat(
     Ok(out)
 }
 
+#[derive(Default)]
+struct JarMetadata {
+    icon_data_url: Option<String>,
+    mod_id: Option<String>,
+    version: Option<String>,
+}
+
+/// Extracts embedded icon, mod id, and version from a `.jar` (or `.jar.disabled`) archive in a single pass.
+fn extract_jar_metadata(jar_path: &Path) -> JarMetadata {
+    use std::io::Read;
+    let mut meta = JarMetadata::default();
+    let Ok(file) = std::fs::File::open(jar_path) else {
+        return meta;
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return meta;
+    };
+
+    let mut icon_path: Option<String> = None;
+
+    // 1. Try Fabric: `fabric.mod.json` -> id, version, icon
+    if let Ok(f) = archive.by_name("fabric.mod.json") {
+        let mut raw = String::new();
+        if f.take(64 * 1024).read_to_string(&mut raw).is_ok()
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            if let Some(id) = val.get("id").and_then(|v| v.as_str()).map(str::trim)
+                && !id.is_empty()
+            {
+                meta.mod_id = Some(id.to_string());
+            }
+            if let Some(ver) = val.get("version").and_then(|v| v.as_str()).map(str::trim)
+                && !ver.is_empty()
+                && !ver.contains("${")
+            {
+                meta.version = Some(ver.to_string());
+            }
+            if let Some(s) = val.get("icon").and_then(|v| v.as_str()) {
+                icon_path = Some(s.to_string());
+            } else if let Some(obj) = val.get("icon").and_then(|v| v.as_object()) {
+                icon_path = obj
+                    .values()
+                    .filter_map(|v| v.as_str())
+                    .next()
+                    .map(|s| s.to_string());
+            }
+        }
+    }
+
+    // 2. Try Quilt: `quilt.mod.json` -> quilt_loader.{id, version, metadata.icon}
+    if (icon_path.is_none() || meta.mod_id.is_none() || meta.version.is_none())
+        && let Ok(f) = archive.by_name("quilt.mod.json")
+    {
+        let mut raw = String::new();
+        if f.take(64 * 1024).read_to_string(&mut raw).is_ok()
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            if meta.mod_id.is_none()
+                && let Some(id) = val
+                    .pointer("/quilt_loader/id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                && !id.is_empty()
+            {
+                meta.mod_id = Some(id.to_string());
+            }
+            if meta.version.is_none()
+                && let Some(ver) = val
+                    .pointer("/quilt_loader/version")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                && !ver.is_empty()
+                && !ver.contains("${")
+            {
+                meta.version = Some(ver.to_string());
+            }
+            if icon_path.is_none() {
+                let icon_val = val.pointer("/quilt_loader/metadata/icon");
+                if let Some(s) = icon_val.and_then(|v| v.as_str()) {
+                    icon_path = Some(s.to_string());
+                } else if let Some(obj) = icon_val.and_then(|v| v.as_object()) {
+                    icon_path = obj
+                        .values()
+                        .filter_map(|v| v.as_str())
+                        .next()
+                        .map(|s| s.to_string());
+                }
+            }
+        }
+    }
+
+    // 3. Try Forge / NeoForge: `META-INF/neoforge.mods.toml` or `META-INF/mods.toml`
+    if icon_path.is_none() || meta.mod_id.is_none() || meta.version.is_none() {
+        for toml_name in ["META-INF/neoforge.mods.toml", "META-INF/mods.toml"] {
+            if let Ok(f) = archive.by_name(toml_name) {
+                let mut raw = String::new();
+                if f.take(64 * 1024).read_to_string(&mut raw).is_ok() {
+                    for line in raw.lines() {
+                        let trimmed = line.trim();
+                        if let Some((lhs, rhs)) = trimmed.split_once('=') {
+                            let key = lhs.trim();
+                            let cleaned = rhs.trim().trim_matches('"').trim_matches('\'');
+                            if cleaned.is_empty() {
+                                continue;
+                            }
+                            if key == "logoFile" && icon_path.is_none() {
+                                icon_path = Some(cleaned.to_string());
+                            } else if key == "modId" && meta.mod_id.is_none() {
+                                meta.mod_id = Some(cleaned.to_string());
+                            } else if key == "version"
+                                && meta.version.is_none()
+                                && !cleaned.contains("${")
+                            {
+                                meta.version = Some(cleaned.to_string());
+                            }
+                        }
+                    }
+                }
+                if icon_path.is_some() && meta.mod_id.is_some() && meta.version.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some(raw_path) = icon_path {
+        let candidate = raw_path.trim_start_matches('/').to_string();
+        if !candidate.is_empty()
+            && let Ok(mut img_entry) = archive.by_name(&candidate)
+            && img_entry.size() <= 256 * 1024
+        {
+            let mut bytes = Vec::with_capacity(img_entry.size() as usize);
+            if img_entry.read_to_end(&mut bytes).is_ok() {
+                let mime = if candidate.to_ascii_lowercase().ends_with(".webp") {
+                    "image/webp"
+                } else if candidate.to_ascii_lowercase().ends_with(".jpg")
+                    || candidate.to_ascii_lowercase().ends_with(".jpeg")
+                {
+                    "image/jpeg"
+                } else {
+                    "image/png"
+                };
+                meta.icon_data_url = Some(format!(
+                    "data:{mime};base64,{}",
+                    crate::screenshots::encode_base64(&bytes)
+                ));
+            }
+        }
+    }
+
+    meta
+}
+
 /// Lists all `.jar` and `.jar.disabled` mods inside `<game_dir>/mods`.
 pub fn list_installed_mods(mods_dir: &Path) -> anyhow::Result<Vec<InstalledModFile>> {
     if !mods_dir.exists() {
@@ -433,10 +1280,14 @@ pub fn list_installed_mods(mods_dir: &Path) -> anyhow::Result<Vec<InstalledModFi
             continue;
         };
         let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let meta = extract_jar_metadata(&path);
         list.push(InstalledModFile {
             filename: name,
             enabled,
             size_bytes,
+            icon_data_url: meta.icon_data_url,
+            mod_id: meta.mod_id,
+            version: meta.version,
         });
     }
     list.sort_by(|a, b| a.filename.to_lowercase().cmp(&b.filename.to_lowercase()));
@@ -604,5 +1455,57 @@ mod tests {
         assert!(dir.join("sodium-extra-0.6.0.jar").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_dependency_from_downloads_moves_valid_jar_only() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!(
+            "pumpkin_mods_dl_import_test_{}",
+            std::process::id()
+        ));
+        let dl_dir = base.join("downloads");
+        let mods_dir = base.join("mods");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&dl_dir).unwrap();
+
+        // Corrupt jar should be ignored.
+        std::fs::write(dl_dir.join("fabric-api-0.1.0.jar"), b"not a zip").unwrap();
+        let skipped = import_dependency_from_downloads(
+            &dl_dir,
+            &mods_dir,
+            "fabric-api",
+            Some("fabric-api-0.1.0.jar"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(skipped, None);
+
+        // Partial chrome download should be ignored.
+        std::fs::write(dl_dir.join("fabric-api-0.2.0.jar.crdownload"), b"partial").unwrap();
+
+        // Valid zip jar should be imported and removed from Downloads.
+        let jar_path = dl_dir.join("fabric-api-0.2.0.jar");
+        let f = std::fs::File::create(&jar_path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        zw.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(br#"{"id":"fabric-api","version":"0.2.0"}"#)
+            .unwrap();
+        zw.finish().unwrap();
+
+        let imported = import_dependency_from_downloads(
+            &dl_dir,
+            &mods_dir,
+            "fabric-api",
+            Some("fabric-api-0.2.0.jar"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(imported.as_deref(), Some("fabric-api-0.2.0.jar"));
+        assert!(!jar_path.exists());
+        assert!(mods_dir.join("fabric-api-0.2.0.jar").is_file());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

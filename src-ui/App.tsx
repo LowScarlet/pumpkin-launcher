@@ -428,11 +428,11 @@ export default function App() {
       <aside
         className={`${
           sidebarCollapsed ? "w-[68px]" : "w-[244px]"
-        } relative z-20 shrink-0 bg-[#141416] border-r border-[#0c0c0e] flex flex-col transition-[width] duration-150`}
+        } relative z-20 shrink-0 bg-[#141416] border-r border-[#0c0c0e] flex flex-col transition-[width] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]`}
       >
         {/* Account Switcher Profile Card (Single Entry Point to Accounts / Dressing Room) */}
-        <div className={sidebarCollapsed ? "p-2.5 flex justify-center" : "p-2.5"}>
-          <div className="relative group/profile w-full flex justify-center">
+        <div className="px-3 py-2.5">
+          <div className="relative group/profile w-full">
             <button
               type="button"
               data-sfx="tab"
@@ -441,11 +441,7 @@ export default function App() {
                 setModsInstanceId(null);
               }}
               aria-label={`Profil ${activeAccount.username} (Dressing Room)`}
-              className={`${
-                sidebarCollapsed
-                  ? "w-11 h-11 justify-center p-1"
-                  : "w-full gap-2.5 px-2.5 py-2 text-left"
-              } flex items-center border transition-colors ${
+              className={`w-full h-11 px-[5px] flex items-center text-left overflow-hidden border transition-colors ${
                 sidebar === "accounts"
                   ? "bg-[#262730] border-[#46a832]"
                   : "bg-[#1d1d20] hover:bg-[#2a2a30] border-[#313137]"
@@ -456,24 +452,28 @@ export default function App() {
                 alt={activeAccount.username}
                 className="w-8 h-8 pixelated shrink-0"
               />
-              {!sidebarCollapsed && (
-                <>
-                  <div className="min-w-0 flex-1">
-                    <div className="text-xs text-white truncate">{activeAccount.username}</div>
-                    <div className="text-[10px] text-stone-400 truncate mt-0.5">
-                      {activeAccountKind}
-                    </div>
+              <div
+                className={`flex items-center gap-2 min-w-0 flex-1 overflow-hidden whitespace-nowrap transition-[opacity,transform,margin] duration-[180ms] ease-out ${
+                  sidebarCollapsed
+                    ? "opacity-0 -translate-x-2 ml-0 pointer-events-none"
+                    : "opacity-100 translate-x-0 ml-2.5 pr-1"
+                }`}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs text-white truncate">{activeAccount.username}</div>
+                  <div className="text-[10px] text-stone-400 truncate mt-0.5">
+                    {activeAccountKind}
                   </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    {config.accounts.length > 1 && (
-                      <span className="px-1 py-0.5 text-[9px] bg-[#141418] border border-[#3a3a45] text-stone-300">
-                        {config.accounts.length}
-                      </span>
-                    )}
-                    <span className="text-stone-400 text-xs">▾</span>
-                  </div>
-                </>
-              )}
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  {config.accounts.length > 1 && (
+                    <span className="px-1 py-0.5 text-[9px] bg-[#141418] border border-[#3a3a45] text-stone-300">
+                      {config.accounts.length}
+                    </span>
+                  )}
+                  <span className="text-stone-400 text-xs">▾</span>
+                </div>
+              </div>
             </button>
 
             {sidebarCollapsed && (
@@ -510,7 +510,7 @@ export default function App() {
             accent="orange"
             onClick={() => {}}
           />
-          <div className={sidebarCollapsed ? "my-2 mx-3 border-t border-[#24242b]" : "my-2 mx-4 border-t border-[#24242b]"} />
+          <div className="my-2 mx-3.5 border-t border-[#24242b]" />
           <SidebarNavButton
             icon="/assets/three_brothers.png"
             eyebrow={snapshot.is_online ? "DISCORD & HUB" : "NO INTERNET"}
@@ -548,9 +548,14 @@ export default function App() {
 
         {/* Dismissible Support / Coffee Donation Card (compact 44x44 icon button when collapsed) */}
         {!donationDismissed && (patchNotesFeed?.release.donation_enabled ?? true) && (
-          <div className={sidebarCollapsed ? "px-2.5 pb-2.5 flex justify-center" : "px-2.5 pb-2.5"}>
-            {sidebarCollapsed ? (
-              <div className="relative group/donate">
+          <div className="px-3 pb-2.5">
+            <div className="relative group/donate w-full">
+              <div
+                className={`relative overflow-hidden transition-[height] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                  sidebarCollapsed ? "h-11" : "h-[126px]"
+                }`}
+              >
+                {/* Compact icon button anchored on left */}
                 <button
                   type="button"
                   data-sfx="success"
@@ -560,7 +565,11 @@ export default function App() {
                     )
                   }
                   aria-label={patchNotesFeed?.release.donation_title || "Like this Launcher?"}
-                  className="w-11 h-11 bg-gradient-to-b from-[#2a1d14] to-[#1a1516] hover:from-[#3a2617] hover:to-[#241a18] border border-orange-500/70 hover:border-orange-400 flex items-center justify-center shadow-[0_6px_16px_rgba(0,0,0,0.5)] transition-colors"
+                  className={`absolute inset-x-0 top-0 h-11 bg-gradient-to-b from-[#2a1d14] to-[#1a1516] hover:from-[#3a2617] hover:to-[#241a18] border border-orange-500/70 hover:border-orange-400 flex items-center justify-center shadow-[0_6px_16px_rgba(0,0,0,0.5)] transition-opacity duration-[180ms] ${
+                    sidebarCollapsed
+                      ? "opacity-100"
+                      : "opacity-0 pointer-events-none"
+                  }`}
                 >
                   <img
                     src="/assets/gifts.png"
@@ -568,6 +577,64 @@ export default function App() {
                     className="w-6 h-6 object-contain pixelated group-hover/donate:scale-110 transition-transform"
                   />
                 </button>
+
+                {/* Expanded card stays fixed 220px wide and clips cleanly from the right */}
+                <div
+                  className={`w-[220px] relative bg-gradient-to-b from-[#241b14] via-[#1c1716] to-[#161519] border border-orange-500/45 p-3 shadow-[0_6px_18px_rgba(0,0,0,0.45)] space-y-2 transition-[opacity,transform] duration-[180ms] ease-out ${
+                    sidebarCollapsed
+                      ? "opacity-0 -translate-x-2 pointer-events-none"
+                      : "opacity-100 translate-x-0"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setDonationDismissed(true)}
+                    title="Sembunyikan untuk sesi ini"
+                    aria-label="Tutup kartu donasi"
+                    className="absolute top-1.5 right-1.5 p-0.5 text-stone-500 hover:text-stone-200 transition-colors"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+
+                  <div className="flex items-start gap-2.5 pr-3">
+                    <div className="w-8 h-8 shrink-0 bg-[#141214] border border-orange-500/50 flex items-center justify-center">
+                      <img
+                        src="/assets/gifts.png"
+                        alt=""
+                        className="w-6 h-6 object-contain pixelated"
+                      />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-[11px] text-orange-300 leading-tight">
+                        {patchNotesFeed?.release.donation_title || "Like this Launcher?"}
+                      </div>
+                      <p className="text-[10px] text-stone-300/90 leading-snug mt-0.5">
+                        {patchNotesFeed?.release.donation_subtitle ||
+                          "Buy us a coffee to support Pumpkin Project!"}
+                      </p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    data-sfx="success"
+                    onClick={() =>
+                      api.openExternalUrl(
+                        patchNotesFeed?.release.donation_url || `${DEFAULT_WEB_URL}/store`
+                      )
+                    }
+                    className="w-full py-1.5 px-2.5 bg-gradient-to-b from-[#ea580c] to-[#c2410c] hover:from-[#f97316] hover:to-[#ea580c] border border-orange-400/70 text-[10.5px] text-white tracking-wide inline-flex items-center justify-center gap-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.25)] transition-colors"
+                  >
+                    <Coffee className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
+                      {patchNotesFeed?.release.donation_button_text || "Give us a Coffee"}
+                    </span>
+                    <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-80" />
+                  </button>
+                </div>
+              </div>
+
+              {sidebarCollapsed && (
                 <div className="pointer-events-none opacity-0 -translate-x-1 group-hover/donate:opacity-100 group-hover/donate:translate-x-0 transition-all duration-150 absolute left-full top-1/2 -translate-y-1/2 ml-2.5 px-2.5 py-1.5 bg-[#121216]/95 border border-orange-500/80 text-[11px] text-white whitespace-nowrap shadow-[0_8px_22px_rgba(0,0,0,0.85)] z-50">
                   <div className="text-orange-300">
                     {patchNotesFeed?.release.donation_title || "Like this Launcher?"}
@@ -579,61 +646,13 @@ export default function App() {
                     </span>
                   </div>
                 </div>
-              </div>
-            ) : (
-              <div className="relative bg-gradient-to-b from-[#241b14] via-[#1c1716] to-[#161519] border border-orange-500/45 p-3 shadow-[0_6px_18px_rgba(0,0,0,0.45)] space-y-2">
-                <button
-                  type="button"
-                  onClick={() => setDonationDismissed(true)}
-                  title="Sembunyikan untuk sesi ini"
-                  aria-label="Tutup kartu donasi"
-                  className="absolute top-1.5 right-1.5 p-0.5 text-stone-500 hover:text-stone-200 transition-colors"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-
-                <div className="flex items-start gap-2.5 pr-3">
-                  <div className="w-8 h-8 shrink-0 bg-[#141214] border border-orange-500/50 flex items-center justify-center">
-                    <img
-                      src="/assets/gifts.png"
-                      alt=""
-                      className="w-6 h-6 object-contain pixelated"
-                    />
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-[11px] text-orange-300 leading-tight">
-                      {patchNotesFeed?.release.donation_title || "Like this Launcher?"}
-                    </div>
-                    <p className="text-[10px] text-stone-300/90 leading-snug mt-0.5">
-                      {patchNotesFeed?.release.donation_subtitle ||
-                        "Buy us a coffee to support Pumpkin Project!"}
-                    </p>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  data-sfx="success"
-                  onClick={() =>
-                    api.openExternalUrl(
-                      patchNotesFeed?.release.donation_url || `${DEFAULT_WEB_URL}/store`
-                    )
-                  }
-                  className="w-full py-1.5 px-2.5 bg-gradient-to-b from-[#ea580c] to-[#c2410c] hover:from-[#f97316] hover:to-[#ea580c] border border-orange-400/70 text-[10.5px] text-white tracking-wide inline-flex items-center justify-center gap-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.25)] transition-colors"
-                >
-                  <Coffee className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">
-                    {patchNotesFeed?.release.donation_button_text || "Give us a Coffee"}
-                  </span>
-                  <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-80" />
-                </button>
-              </div>
-            )}
+              )}
+            </div>
           </div>
         )}
 
         {/* Bottom Settings Anchor */}
-        <div className="border-t border-[#242429] pt-1 pb-2.5 space-y-2">
+        <div className="border-t border-[#242429] pt-1 pb-2.5">
           <SidebarNavButton
             icon="/assets/gear.png"
             eyebrow="LAUNCHER"
@@ -646,11 +665,13 @@ export default function App() {
               setModsInstanceId(null);
             }}
           />
-          {!sidebarCollapsed && (
-            <div className="px-4 text-[10px] text-stone-500 truncate">
-              {activeInstance.name} &nbsp;•&nbsp; MC {activeInstance.minecraft_version}
-            </div>
-          )}
+          <div
+            className={`px-5 text-[10px] text-stone-500 truncate whitespace-nowrap overflow-hidden transition-[opacity,max-height,margin] duration-[180ms] ease-out ${
+              sidebarCollapsed ? "opacity-0 max-h-0 mt-0" : "opacity-100 max-h-6 mt-2"
+            }`}
+          >
+            {activeInstance.name} &nbsp;•&nbsp; MC {activeInstance.minecraft_version}
+          </div>
         </div>
       </aside>
 
@@ -1012,9 +1033,7 @@ function SidebarNavButton({
         title={collapsed ? undefined : tooltip}
         aria-label={title}
         onClick={disabled ? undefined : onClick}
-        className={`relative w-full flex items-center ${
-          collapsed ? "justify-center px-0 py-2.5" : "gap-3 px-4 py-2.5 text-left"
-        } transition-colors ${
+        className={`relative w-full flex items-center pl-[19px] pr-3 py-2.5 text-left overflow-hidden whitespace-nowrap transition-colors ${
           disabled
             ? "text-stone-500 opacity-60 cursor-not-allowed"
             : active
@@ -1031,27 +1050,33 @@ function SidebarNavButton({
             alt={title}
             className={`w-7 h-7 object-contain pixelated ${disabled ? "grayscale" : ""}`}
           />
-          {collapsed && badge && (
+          {badge && (
             <span
-              className={`absolute -top-0.5 -right-0.5 w-2.5 h-2.5 border border-[#141416] ${dotColor}`}
+              className={`absolute -top-0.5 -right-0.5 w-2.5 h-2.5 border border-[#141416] transition-[opacity,transform] duration-[180ms] ${dotColor} ${
+                collapsed ? "opacity-100 scale-100" : "opacity-0 scale-50 pointer-events-none"
+              }`}
             />
           )}
         </div>
-        {!collapsed && (
-          <>
-            <div className="min-w-0 flex-1">
-              <div className="text-[9.5px] text-stone-400 leading-tight truncate">{eyebrow}</div>
-              <div className="text-xs leading-tight mt-0.5 truncate">{title}</div>
-            </div>
-            {badge && (
-              <span
-                className={`px-1.5 py-0.5 text-[9px] tracking-wider border shrink-0 ${badgeColor}`}
-              >
-                {badge}
-              </span>
-            )}
-          </>
-        )}
+        <div
+          className={`flex items-center gap-2 min-w-0 flex-1 overflow-hidden whitespace-nowrap transition-[opacity,transform,margin] duration-[180ms] ease-out ${
+            collapsed
+              ? "opacity-0 -translate-x-2 ml-0 pointer-events-none"
+              : "opacity-100 translate-x-0 ml-3"
+          }`}
+        >
+          <div className="min-w-0 flex-1">
+            <div className="text-[9.5px] text-stone-400 leading-tight truncate">{eyebrow}</div>
+            <div className="text-xs leading-tight mt-0.5 truncate">{title}</div>
+          </div>
+          {badge && (
+            <span
+              className={`px-1.5 py-0.5 text-[9px] tracking-wider border shrink-0 ${badgeColor}`}
+            >
+              {badge}
+            </span>
+          )}
+        </div>
       </button>
 
       {collapsed && (

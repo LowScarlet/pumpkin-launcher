@@ -14,8 +14,10 @@ import type {
   McPanoramaItem,
   MinecraftTextures,
   ModCompatInfo,
-  ModrinthSearchItem,
+  ModUpdateInfo,
+  ModrinthSearchPage,
   ModrinthVersionItem,
+  ResolvedModDependency,
   OfficialBackgroundItem,
   PatchNotesFeed,
   PumpkinServerHub,
@@ -98,10 +100,44 @@ export const api = {
   fetchMinecraftVersions: () => invoke<string[]>("fetch_minecraft_versions"),
   fetchFabricLoaderVersions: (mcVersion: string) =>
     invoke<FabricLoaderOption[]>("fetch_fabric_loader_versions", { mcVersion }),
-  searchModrinth: (query: string, mcVersion: string) =>
-    invoke<ModrinthSearchItem[]>("search_modrinth", { query, mcVersion }),
+  searchModrinth: (
+    query: string,
+    mcVersion: string,
+    category?: string,
+    offset?: number
+  ) =>
+    invoke<ModrinthSearchPage>("search_modrinth", {
+      query,
+      mcVersion,
+      category: category ?? null,
+      offset: offset ?? 0,
+    }),
+  fetchModCategories: (slugs: string[]) =>
+    invoke<Record<string, string>>("fetch_mod_categories", { slugs }),
+  resolveModDependencies: (slug: string, mcVersion: string) =>
+    invoke<ResolvedModDependency[]>("resolve_mod_dependencies", { slug, mcVersion }),
   checkModsCompat: (slugs: string[], mcVersion: string) =>
     invoke<ModCompatInfo[]>("check_mods_compat", { slugs, mcVersion }),
+  checkModUpdates: (instanceId: string) =>
+    invoke<ModUpdateInfo[]>("check_mod_updates", { instanceId }),
+  updateInstanceMods: (instanceId: string, slugs: string[]) =>
+    invoke<LauncherConfig>("update_instance_mods", { instanceId, slugs }),
+  rollbackInstanceMods: (instanceId: string, slugs: string[]) =>
+    invoke<LauncherConfig>("rollback_instance_mods", { instanceId, slugs }),
+  getDownloadsDir: () => invoke<string>("get_downloads_dir"),
+  openDownloadsFolder: () => invoke<void>("open_downloads_folder"),
+  importModFromDownloads: (
+    instanceId: string,
+    slug: string,
+    expectedFilename?: string | null,
+    enable = true
+  ) =>
+    invoke<string | null>("import_mod_from_downloads", {
+      instanceId,
+      slug,
+      expectedFilename: expectedFilename ?? null,
+      enable,
+    }),
   fetchModrinthVersions: (slug: string, mcVersion: string, filterMcVersion = true) =>
     invoke<ModrinthVersionItem[]>("fetch_modrinth_versions", {
       slug,

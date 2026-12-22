@@ -16,6 +16,20 @@ export interface AccountProfile {
   cape: CapeStyle;
 }
 
+export interface PendingModDependency {
+  project_id: string;
+  slug: string;
+  name: string;
+  description?: string;
+  icon_url?: string | null;
+  category?: string | null;
+  version_id?: string | null;
+  version_number?: string | null;
+  filename?: string | null;
+  download_url?: string | null;
+  status: "manual" | "skipped";
+}
+
 export interface ModToggleItem {
   slug: string;
   name: string;
@@ -26,6 +40,10 @@ export interface ModToggleItem {
   version_id?: string | null;
   version_number?: string | null;
   filename?: string | null;
+  previous_version_id?: string | null;
+  previous_version_number?: string | null;
+  previous_filename?: string | null;
+  pending_dependencies?: PendingModDependency[];
 }
 
 export interface InstanceProfile {
@@ -172,6 +190,12 @@ export interface ModrinthSearchItem {
   icon_url: string | null;
   downloads: number;
   author: string;
+  category?: string | null;
+}
+
+export interface ModrinthSearchPage {
+  hits: ModrinthSearchItem[];
+  total_hits: number;
 }
 
 export interface ModCompatInfo {
@@ -200,6 +224,35 @@ export interface InstalledModFile {
   filename: string;
   enabled: boolean;
   size_bytes: number;
+  icon_data_url?: string | null;
+  mod_id?: string | null;
+  version?: string | null;
+}
+
+export interface ModUpdateInfo {
+  slug: string;
+  installed_filename: string | null;
+  current_version_id: string | null;
+  current_version_number: string | null;
+  latest_version_id: string;
+  latest_version_number: string;
+  latest_filename: string;
+  latest_download_url: string;
+  has_update: boolean;
+}
+
+export interface ResolvedModDependency {
+  project_id: string;
+  slug: string;
+  title: string;
+  description: string;
+  icon_url: string | null;
+  downloads: number;
+  category?: string | null;
+  version_id?: string | null;
+  version_number?: string | null;
+  filename?: string | null;
+  download_url?: string | null;
 }
 
 export interface RustReleaseOption {
