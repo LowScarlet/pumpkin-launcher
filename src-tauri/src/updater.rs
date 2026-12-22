@@ -535,14 +535,15 @@ mod tests {
 
     #[test]
     fn extracts_exe_from_portable_zip_and_rejects_corrupt_payload() {
-        // Direct MZ executable
+        // Direct MZ executable (Windows)
         let mut fake_exe = vec![0u8; 128];
         fake_exe[0] = b'M';
         fake_exe[1] = b'Z';
-        let direct = extract_or_validate_update(&fake_exe).expect("accept direct MZ exe");
+        let direct =
+            extract_or_validate_update_for(&fake_exe, true).expect("accept direct MZ exe");
         assert_eq!(direct.exe_bytes, fake_exe);
 
-        // Portable ZIP containing PumpkinLauncher.exe
+        // Portable ZIP containing PumpkinLauncher.exe (Windows)
         let mut cursor = Cursor::new(Vec::new());
         {
             let mut zw = zip::ZipWriter::new(&mut cursor);
@@ -552,7 +553,8 @@ mod tests {
             zw.finish().unwrap();
         }
         let zip_bytes = cursor.into_inner();
-        let from_zip = extract_or_validate_update(&zip_bytes).expect("extract exe from zip");
+        let from_zip =
+            extract_or_validate_update_for(&zip_bytes, true).expect("extract exe from zip");
         assert_eq!(from_zip.exe_bytes, fake_exe);
 
         // HTML page should be rejected cleanly
