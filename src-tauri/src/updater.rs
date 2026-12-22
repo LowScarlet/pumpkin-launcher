@@ -111,6 +111,13 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 
 pub fn extract_or_validate_update(payload: &[u8]) -> anyhow::Result<ExtractedUpdate> {
+    extract_or_validate_update_for(payload, cfg!(target_os = "windows"))
+}
+
+pub fn extract_or_validate_update_for(
+    payload: &[u8],
+    is_windows: bool,
+) -> anyhow::Result<ExtractedUpdate> {
     if payload.len() < 64 {
         anyhow::bail!("File update terlalu kecil atau kosong.");
     }
@@ -121,7 +128,7 @@ pub fn extract_or_validate_update(payload: &[u8]) -> anyhow::Result<ExtractedUpd
             .map_err(|e| anyhow::anyhow!("Gagal membuka arsip ZIP update: {e}"))?;
 
         let mut preferred_idx: Option<usize> = None;
-        let mut fallback_exe_idx: Option<usize> = None;
+        let mut fallback_bin_idx: Option<usize> = None;
         let mut webview_dll_idx: Option<usize> = None;
 
         for i in 0..archive.len() {
@@ -133,17 +140,34 @@ pub fn extract_or_validate_update(payload: &[u8]) -> anyhow::Result<ExtractedUpd
             }
             let lower = entry.name().replace('\\', "/").to_ascii_lowercase();
             let base = lower.rsplit('/').next().unwrap_or(&lower);
-            if base == "pumpkinlauncher.exe" || base == "pumpkincraft-tauri.exe" {
+            if is_windows {
+                if base == "pumpkinlauncher.exe" || base == "pumpkincraft-tauri.exe" {
+                    preferred_idx = Some(i);
+                } else if base.ends_with(".exe") && fallback_bin_idx.is_none() {
+                    fallback_bin_idx = Some(i);
+                } else if base == "webview2loader.dll" {
+                    webview_dll_idx = Some(i);
+                }
+            } else if base == "pumpkinlauncher"
+                || base == "pumpkincraft-tauri"
+                || base == "pumpkinlauncher-linux-x86_64"
+            {
                 preferred_idx = Some(i);
-            } else if base.ends_with(".exe") && fallback_exe_idx.is_none() {
-                fallback_exe_idx = Some(i);
-            } else if base == "webview2loader.dll" {
-                webview_dll_idx = Some(i);
+            } else if !base.ends_with(".txt")
+                && !base.ends_with(".md")
+                && !base.ends_with(".exe")
+                && !base.ends_with(".dll")
+                && !base.ends_with(".json")
+                && fallback_bin_idx.is_none()
+            {
+                fallback_bin_idx = Some(i);
             }
         }
 
-        let Some(exe_idx) = preferred_idx.or(fallback_exe_idx) else {
-            anyhow::bail!("Arsip ZIP tidak berisi file executable PumpkinLauncher.exe.");
+        let Some(exe_idx) = preferred_idx.or(fallback_bin_idx) else {
+            anyhow::bail!(
+                "Arsip ZIP tidak berisi file executable PumpkinLauncher yang sesuai untuk sistem operasi ini."
+            );
         };
 
         let mut exe_bytes = Vec::new();
@@ -155,11 +179,17 @@ pub fn extract_or_validate_update(payload: &[u8]) -> anyhow::Result<ExtractedUpd
             entry.read_to_end(&mut exe_bytes)?;
         }
 
-        if exe_bytes.len() < 64 || !exe_bytes.starts_with(b"MZ") {
-            anyhow::bail!("Executable di dalam ZIP bukan binary Windows (.exe) yang valid.");
+        if is_windows {
+            if exe_bytes.len() < 64 || !exe_bytes.starts_with(b"MZ") {
+                anyhow::bail!("Executable di dalam ZIP bukan binary Windows (.exe) yang valid.");
+            }
+        } else if exe_bytes.len() < 64 || !exe_bytes.starts_with(b"\x7fELF") {
+            anyhow::bail!("Executable di dalam ZIP bukan binary Linux (ELF) yang valid.");
         }
 
-        let webview_dll_bytes = if let Some(dll_idx) = webview_dll_idx {
+        let webview_dll_bytes = if is_windows
+            && let Some(dll_idx) = webview_dll_idx
+        {
             let mut buf = Vec::new();
             if let Ok(mut entry) = archive.by_index(dll_idx)
                 && entry.size() <= 16 * 1024 * 1024
@@ -180,8 +210,14 @@ pub fn extract_or_validate_update(payload: &[u8]) -> anyhow::Result<ExtractedUpd
         });
     }
 
-    // Case 2: Direct Windows PE executable (`MZ`)
-    if payload.starts_with(b"MZ") {
+    // Case 2: Direct native executable (Windows PE `MZ` or Linux ELF `\x7fELF`)
+    if is_windows && payload.starts_with(b"MZ") {
+        return Ok(ExtractedUpdate {
+            exe_bytes: payload.to_vec(),
+            webview_dll_bytes: None,
+        });
+    }
+    if !is_windows && payload.starts_with(b"\x7fELF") {
         return Ok(ExtractedUpdate {
             exe_bytes: payload.to_vec(),
             webview_dll_bytes: None,
@@ -189,7 +225,7 @@ pub fn extract_or_validate_update(payload: &[u8]) -> anyhow::Result<ExtractedUpd
     }
 
     anyhow::bail!(
-        "File update tidak valid (bukan .zip portable maupun .exe Windows). Pastikan Link Download di Admin adalah direct download, bukan halaman HTML."
+        "File update tidak valid untuk sistem operasi ini. Pastikan Link Download sesuai OS (.zip portable / executable langsung), bukan halaman HTML."
     )
 }
 
@@ -459,8 +495,19 @@ del /f /q \"%~f0\" >nul 2>&1\r\n"
 
     #[cfg(not(target_os = "windows"))]
     {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(staged_exe, perms)?;
+        }
         std::fs::rename(staged_exe, current_exe)?;
-        let _ = Command::new(current_exe).spawn();
+        // Wait briefly so the current process exits & releases the single-instance lock
+        // before relaunching the updated Linux/Unix executable.
+        let exe_str = current_exe.display().to_string();
+        let _ = Command::new("sh")
+            .args(["-c", "sleep 1; exec \"$1\"", "_", &exe_str])
+            .spawn();
         Ok(())
     }
 }
@@ -510,6 +557,32 @@ mod tests {
 
         // HTML page should be rejected cleanly
         let html = b"<!DOCTYPE html><html><body>Not a binary file at all - 12345678901234567890</body></html>";
-        assert!(extract_or_validate_update(html).is_err());
+        assert!(extract_or_validate_update_for(html, true).is_err());
+        assert!(extract_or_validate_update_for(html, false).is_err());
+
+        // Linux ELF direct binary & portable ZIP
+        let mut fake_elf = vec![0u8; 128];
+        fake_elf[0..4].copy_from_slice(b"\x7fELF");
+        let direct_linux =
+            extract_or_validate_update_for(&fake_elf, false).expect("accept direct ELF binary");
+        assert_eq!(direct_linux.exe_bytes, fake_elf);
+        // Windows should reject Linux ELF and Linux should reject Windows MZ
+        assert!(extract_or_validate_update_for(&fake_elf, true).is_err());
+        assert!(extract_or_validate_update_for(&fake_exe, false).is_err());
+
+        let mut linux_cursor = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut linux_cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("README-PORTABLE.txt", opts).unwrap();
+            zw.write_all(b"readme").unwrap();
+            zw.start_file("PumpkinLauncher", opts).unwrap();
+            zw.write_all(&fake_elf).unwrap();
+            zw.finish().unwrap();
+        }
+        let linux_zip = linux_cursor.into_inner();
+        let from_linux_zip = extract_or_validate_update_for(&linux_zip, false)
+            .expect("extract Linux ELF binary from zip");
+        assert_eq!(from_linux_zip.exe_bytes, fake_elf);
     }
 }
