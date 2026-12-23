@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 0.3.0)"
+        description: "Release version (e.g. 1.0.5)"
         required: true
         type: string
 
@@ -15,32 +15,40 @@ permissions:
   contents: write
 
 jobs:
+  meta:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Determine release version
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VER=$(echo "${{ inputs.version }}" | tr -d '[:space:]' | sed 's/^[vV]//')
+            TAG="v${VER}"
+          else
+            TAG="${{ github.ref_name }}"
+            VER=$(echo "${TAG}" | sed 's/^[vV]//')
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
   build-windows:
     name: Build Windows Portable Release
+    needs: meta
     runs-on: windows-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Determine release version
-        id: meta
-        shell: pwsh
-        run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $ver = "${{ inputs.version }}".Trim().TrimStart("v", "V")
-            $tag = "v$ver"
-          } else {
-            $tag = "${{ github.ref_name }}"
-            $ver = $tag.TrimStart("v", "V")
-          }
-          echo "version=$ver" >> $env:GITHUB_OUTPUT
-          echo "tag=$tag" >> $env:GITHUB_OUTPUT
-
       - name: Sync version into Cargo.toml & tauri.conf.json
         shell: pwsh
         run: |
-          $ver = "${{ steps.meta.outputs.version }}"
+          $ver = "${{ needs.meta.outputs.version }}"
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
           $cargoPath = "src-tauri/Cargo.toml"
@@ -66,6 +74,7 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
+          prefix-key: win-v1
 
       - name: Install frontend dependencies & build Vite bundle
         env:
@@ -86,11 +95,11 @@ jobs:
           PUMPKIN_DISCORD_APP_ID: ${{ vars.PUMPKIN_DISCORD_APP_ID || '1024709157393268868' }}
         run: cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
 
-      - name: Package portable ZIP & compute SHA256SUMS.txt
+      - name: Package Windows portable ZIP & SHA-256
         shell: pwsh
         run: |
-          $ver = "${{ steps.meta.outputs.version }}"
-          $outDir = "release-artifacts"
+          $ver = "${{ needs.meta.outputs.version }}"
+          $outDir = "release-artifacts-windows"
           $stageDir = "$outDir/stage"
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
@@ -98,8 +107,8 @@ jobs:
           Copy-Item -Force "src-tauri/target/release/pumpkincraft-tauri.exe" "$outDir/PumpkinLauncher.exe"
 
           $readme = @"
-          Pumpkin Launcher v$ver (Portable)
-          ==================================
+          Pumpkin Launcher v$ver (Windows Portable)
+          =========================================
           1. Ekstrak seluruh isi ZIP ini ke folder pilihanmu (mis. D:\Games\PumpkinLauncher\).
           2. Jalankan PumpkinLauncher.exe.
           3. Semua data (instances, mods, configs, screenshots, cache) tersimpan otomatis di folder ini.
@@ -115,18 +124,151 @@ jobs:
           $exeHash = (Get-FileHash -Path "$outDir/PumpkinLauncher.exe" -Algorithm SHA256).Hash.ToLower()
 
           $sums = "$zipHash  $zipName`n$exeHash  PumpkinLauncher.exe`n"
-          [System.IO.File]::WriteAllText("$outDir/SHA256SUMS.txt", $sums, $utf8NoBom)
+          [System.IO.File]::WriteAllText("$outDir/SHA256SUMS-windows.txt", $sums, $utf8NoBom)
+          Remove-Item -Recurse -Force $stageDir
 
-          Write-Host "=== SHA256SUMS.txt ==="
-          Write-Host $sums
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: release-artifacts-windows/
+
+  build-linux:
+    name: Build Linux Portable Release
+    needs: meta
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Tauri v2 Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            pkg-config \
+            zip
+
+      - name: Sync version into Cargo.toml & tauri.conf.json
+        shell: bash
+        run: |
+          VER="${{ needs.meta.outputs.version }}"
+          sed -i "0,/^version = \"[^\"]*\"/s//version = \"${VER}\"/" src-tauri/Cargo.toml
+          sed -i "0,/\"version\": \"[^\"]*\"/s//\"version\": \"${VER}\"/" src-tauri/tauri.conf.json
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust build cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          prefix-key: linux-v1
+
+      - name: Install frontend dependencies & build Vite bundle
+        env:
+          VITE_PUMPKIN_SERVER_IP: ${{ vars.PUMPKIN_SERVER_IP || 'mc.pumpkinproject.my.id' }}
+          VITE_PUMPKIN_WEB_URL: ${{ vars.PUMPKIN_WEB_URL || 'https://pumpkinproject.my.id' }}
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Tauri Linux release binary
+        env:
+          PUMPKIN_SERVER_IP: ${{ vars.PUMPKIN_SERVER_IP || 'mc.pumpkinproject.my.id' }}
+          PUMPKIN_WEB_URL: ${{ vars.PUMPKIN_WEB_URL || 'https://pumpkinproject.my.id' }}
+          PUMPKIN_MS_CLIENT_ID: ${{ secrets.PUMPKIN_MS_CLIENT_ID }}
+          PUMPKIN_DISCORD_APP_ID: ${{ vars.PUMPKIN_DISCORD_APP_ID || '1024709157393268868' }}
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
+
+      - name: Package Linux portable ZIP & SHA-256
+        shell: bash
+        run: |
+          VER="${{ needs.meta.outputs.version }}"
+          OUT_DIR="release-artifacts-linux"
+          STAGE_DIR="${OUT_DIR}/stage"
+          mkdir -p "${STAGE_DIR}"
+
+          cp "src-tauri/target/release/pumpkincraft-tauri" "${STAGE_DIR}/PumpkinLauncher"
+          chmod +x "${STAGE_DIR}/PumpkinLauncher"
+          cp "${STAGE_DIR}/PumpkinLauncher" "${OUT_DIR}/PumpkinLauncher-linux-x86_64"
+          chmod +x "${OUT_DIR}/PumpkinLauncher-linux-x86_64"
+
+          cat > "${STAGE_DIR}/README-PORTABLE.txt" <<EOF
+          Pumpkin Launcher v${VER} (Linux x86_64 Portable)
+          ================================================
+          1. Ekstrak isi ZIP ini ke folder pilihanmu (mis. ~/Games/PumpkinLauncher/).
+          2. Pastikan izin eksekusi aktif: chmod +x ./PumpkinLauncher
+          3. Jalankan: ./PumpkinLauncher
+          4. Semua data (instances, mods, configs, screenshots, cache) tersimpan otomatis di folder ini.
+             Auto-updater 1-klik di dalam launcher akan otomatis memperbarui binary Linux ini.
+          EOF
+
+          ZIP_NAME="PumpkinLauncher-Linux-v${VER}.zip"
+          (cd "${STAGE_DIR}" && zip -9 "../${ZIP_NAME}" PumpkinLauncher README-PORTABLE.txt)
+
+          (cd "${OUT_DIR}" && sha256sum "${ZIP_NAME}" "PumpkinLauncher-linux-x86_64" > SHA256SUMS-linux.txt)
+          rm -rf "${STAGE_DIR}"
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: release-artifacts-linux/
+
+  publish-release:
+    name: Publish Combined GitHub Release
+    needs: [meta, build-windows, build-linux]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-artifacts
+          path: release-artifacts/
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-artifacts
+          path: release-artifacts/
+
+      - name: Merge SHA256SUMS.txt
+        shell: bash
+        run: |
+          cat release-artifacts/SHA256SUMS-windows.txt release-artifacts/SHA256SUMS-linux.txt > release-artifacts/SHA256SUMS.txt
+          rm -f release-artifacts/SHA256SUMS-windows.txt release-artifacts/SHA256SUMS-linux.txt
+          echo "=== Combined SHA256SUMS.txt ==="
+          cat release-artifacts/SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: Pumpkin Launcher ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: Pumpkin Launcher ${{ needs.meta.outputs.tag }}
           generate_release_notes: true
           files: |
-            release-artifacts/PumpkinLauncher-Portable-v${{ steps.meta.outputs.version }}.zip
+            release-artifacts/PumpkinLauncher-Portable-v${{ needs.meta.outputs.version }}.zip
             release-artifacts/PumpkinLauncher.exe
+            release-artifacts/PumpkinLauncher-Linux-v${{ needs.meta.outputs.version }}.zip
+            release-artifacts/PumpkinLauncher-linux-x86_64
             release-artifacts/SHA256SUMS.txt

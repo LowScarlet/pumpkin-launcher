@@ -332,6 +332,16 @@ fn save_cached_feed_in(dir: &Path, feed: &PatchNotesFeed) -> anyhow::Result<()> 
     Ok(())
 }
 
+fn current_os_query() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "windows"
+    }
+}
+
 pub async fn sync_patch_notes(is_online: bool) -> PatchNotesFeed {
     let cache_dir = LauncherConfig::patch_notes_dir();
     if !is_online {
@@ -339,7 +349,10 @@ pub async fn sync_patch_notes(is_online: bool) -> PatchNotesFeed {
     }
 
     let base_url = LauncherConfig::effective_web_url();
-    let endpoint = format!("{base_url}/api/launcher/patch-notes");
+    let endpoint = format!(
+        "{base_url}/api/launcher/patch-notes?os={}",
+        current_os_query()
+    );
 
     let Ok(client) = reqwest::Client::builder()
         .user_agent(format!("PumpkinLauncher/{CURRENT_LAUNCHER_VERSION}"))
