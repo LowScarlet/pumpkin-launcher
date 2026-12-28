@@ -954,16 +954,30 @@ export function AccountsView({
  * and seamlessly falls back to the locally cached Mojang skin head when offline.
  */
 function SideSkinPreview({ account, isOnline }: { account: AccountProfile; isOnline: boolean }) {
-  const [fallback, setFallback] = useState(false);
+  const [providerIdx, setProviderIdx] = useState(0);
   const cachedHead = useSkinHead(account.username);
 
+  const identifier = useMemo(() => {
+    const cleanUuid = account.uuid?.replace(/-/g, "").trim();
+    if (cleanUuid && /^[0-9a-fA-F]{32}$/.test(cleanUuid)) {
+      return cleanUuid;
+    }
+    return account.username?.trim() || "Steve";
+  }, [account.uuid, account.username]);
+
+  const providers = useMemo(
+    () => [
+      `https://vzge.me/full/384/${encodeURIComponent(identifier)}`,
+      `https://mc-heads.net/body/${encodeURIComponent(identifier)}/240`,
+    ],
+    [identifier]
+  );
+
   useEffect(() => {
-    setFallback(false);
-  }, [account.username, isOnline]);
+    setProviderIdx(0);
+  }, [identifier, isOnline]);
 
-  const url = `https://mc-heads.net/body/${encodeURIComponent(account.username || "Steve")}/240`;
-
-  if (!isOnline || fallback) {
+  if (!isOnline || providerIdx >= providers.length) {
     return (
       <div className="h-[300px] flex flex-col items-center justify-center gap-3">
         <img
@@ -978,9 +992,9 @@ function SideSkinPreview({ account, isOnline }: { account: AccountProfile; isOnl
   return (
     <div className="h-[300px] flex items-center justify-center">
       <img
-        src={url}
+        src={providers[providerIdx]}
         alt={account.username}
-        onError={() => setFallback(true)}
+        onError={() => setProviderIdx((prev) => prev + 1)}
         className="h-[268px] w-auto object-contain pixelated drop-shadow-[0_14px_22px_rgba(0,0,0,0.85)] pointer-events-none"
       />
     </div>

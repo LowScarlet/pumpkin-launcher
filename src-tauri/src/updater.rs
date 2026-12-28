@@ -151,14 +151,19 @@ pub fn extract_or_validate_update_for(
             let lower = entry.name().replace('\\', "/").to_ascii_lowercase();
             let base = lower.rsplit('/').next().unwrap_or(&lower);
             if is_windows {
-                if base == "pumpkinlauncher.exe" || base == "pumpkincraft-tauri.exe" {
+                if base == "plauncher.exe"
+                    || base == "pumpkinlauncher.exe"
+                    || base == "pumpkincraft-tauri.exe"
+                {
                     preferred_idx = Some(i);
                 } else if base.ends_with(".exe") && fallback_bin_idx.is_none() {
                     fallback_bin_idx = Some(i);
                 } else if base == "webview2loader.dll" {
                     webview_dll_idx = Some(i);
                 }
-            } else if base == "pumpkinlauncher"
+            } else if base == "plauncher"
+                || base == "plauncher-linux-x86_64"
+                || base == "pumpkinlauncher"
                 || base == "pumpkincraft-tauri"
                 || base == "pumpkinlauncher-linux-x86_64"
             {

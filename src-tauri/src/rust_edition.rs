@@ -1449,6 +1449,61 @@ pub async fn run_rust_launch(
         });
     }
 
+    // Tail Horizon's `logs/latest.log` so chat & dimension transitions (which Horizon writes
+    // to latest.log rather than stdout) update Discord Rich Presence live!
+    if is_horizon_game {
+        let log_path = instance_dir.join("logs").join("latest.log");
+        let tail_stop = Arc::clone(&branding_stop);
+        let tail_inner = Arc::clone(&inner);
+        let tail_cfg = Arc::clone(&config_state);
+        let tail_rpc = Arc::clone(&discord_rpc);
+        let tail_mc_ver = instance.minecraft_version.clone();
+        tauri::async_runtime::spawn(async move {
+            use std::io::{BufRead, Seek, SeekFrom};
+            let mut offset = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+            while !tail_stop.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let Ok(meta) = std::fs::metadata(&log_path) else {
+                    continue;
+                };
+                let len = meta.len();
+                if len < offset {
+                    // Horizon rotated/truncated latest.log on startup
+                    offset = 0;
+                }
+                if len == offset {
+                    continue;
+                }
+                let Ok(mut file) = std::fs::File::open(&log_path) else {
+                    continue;
+                };
+                if file.seek(SeekFrom::Start(offset)).is_err() {
+                    continue;
+                }
+                let mut reader = std::io::BufReader::new(file);
+                let mut line = String::new();
+                let mut changed = false;
+                while let Ok(n) = reader.read_line(&mut line) {
+                    if n == 0 {
+                        break;
+                    }
+                    offset = offset.saturating_add(n as u64);
+                    if let Some(next_status) = parse_mc_presence_log(&line, &tail_mc_ver)
+                        && let Ok(mut s) = tail_inner.lock()
+                        && s.in_game_status.as_deref() != Some(next_status.as_str())
+                    {
+                        s.in_game_status = Some(next_status);
+                        changed = true;
+                    }
+                    line.clear();
+                }
+                if changed {
+                    sync_discord_presence_parts(&tail_cfg, &tail_inner, &tail_rpc);
+                }
+            }
+        });
+    }
+
     if let Ok(mut s) = inner.lock() {
         s.busy = false;
         s.progress = None;

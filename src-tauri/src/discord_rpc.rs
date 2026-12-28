@@ -124,7 +124,7 @@ pub fn parse_mc_presence_log(line: &str, mc_version: &str) -> Option<String> {
         }
     }
 
-    // 2. PumpkinCraft custom locations & dimension transitions (chat/log):
+    // 2. PumpkinCraft custom locations & dimension transitions (chat/log, normal + SmallCaps):
     if lower.contains("ruined catacomb") || line.contains("ʀᴜɪɴᴇᴅ ᴄᴀᴛᴀᴄᴏᴍʙ") {
         return Some("Berada di Ruined Catacomb".to_string());
     }
@@ -132,6 +132,7 @@ pub fn parse_mc_presence_log(line: &str, mc_version: &str) -> Option<String> {
         || lower.contains("(nether)")
         || line.contains("(ɴᴇᴛʜᴇʀ)")
         || lower.contains("memasuki nether")
+        || line.contains("ᴍᴇᴍᴀsᴜᴋɪ ɴᴇᴛʜᴇʀ")
     {
         return Some("Berada di Nether".to_string());
     }
@@ -139,12 +140,18 @@ pub fn parse_mc_presence_log(line: &str, mc_version: &str) -> Option<String> {
         || lower.contains("(the end)")
         || line.contains("(ᴛʜᴇ ᴇɴᴅ)")
         || lower.contains("memasuki the end")
+        || line.contains("ᴍᴇᴍᴀsᴜᴋɪ ᴛʜᴇ ᴇɴᴅ")
     {
         return Some("Berada di The End".to_string());
+    }
+    if lower.contains("memasuki pulau") || line.contains("ᴍᴇᴍᴀsᴜᴋɪ ᴘᴜʟᴀᴜ") {
+        return Some("Berada di Pulau".to_string());
     }
     if lower.contains("minecraft:overworld")
         || lower.contains("(overworld)")
         || line.contains("(ᴏᴠᴇʀᴡᴏʀʟᴅ)")
+        || lower.contains("memasuki overworld")
+        || line.contains("ᴍᴇᴍᴀsᴜᴋɪ ᴏᴠᴇʀᴡᴏʀʟᴅ")
     {
         return Some("Berada di Overworld".to_string());
     }
@@ -542,6 +549,22 @@ mod tests {
             )
             .as_deref(),
             Some("Berada di Ruined Catacomb")
+        );
+        assert_eq!(
+            parse_mc_presence_log(
+                "[04:30:00] [Render thread/INFO]: [CHAT]  !  ✦ ᴍᴇᴍᴀsᴜᴋɪ ɴᴇᴛʜᴇʀ.",
+                "26.4.1"
+            )
+            .as_deref(),
+            Some("Berada di Nether")
+        );
+        assert_eq!(
+            parse_mc_presence_log(
+                "[04:31:00] [Render thread/INFO]: [CHAT]  !  ✦ ᴍᴇᴍᴀsᴜᴋɪ ᴛʜᴇ ᴇɴᴅ.",
+                "26.4.1"
+            )
+            .as_deref(),
+            Some("Berada di The End")
         );
         assert_eq!(
             parse_mc_presence_log(

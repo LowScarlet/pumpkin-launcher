@@ -61,11 +61,31 @@ const INITIAL_SNAPSHOT: RuntimeSnapshot = {
   logs: [],
 };
 
+const LAST_EDITION_STORAGE_KEY = "pumpkin_last_edition";
+
+function readInitialEdition(): Edition {
+  try {
+    return window.localStorage.getItem(LAST_EDITION_STORAGE_KEY) === "Rust" ? "Rust" : "Java";
+  } catch {
+    return "Java";
+  }
+}
+
 export default function App() {
   const [config, setConfig] = useState<LauncherConfig | null>(null);
   const [snapshot, setSnapshot] = useState<RuntimeSnapshot>(INITIAL_SNAPSHOT);
-  const [sidebar, setSidebar] = useState<SidebarSection>("java");
-  const [lastEdition, setLastEdition] = useState<Edition>("Java");
+  const [sidebar, setSidebar] = useState<SidebarSection>(() =>
+    readInitialEdition() === "Rust" ? "rust" : "java"
+  );
+  const [lastEdition, setLastEdition] = useState<Edition>(readInitialEdition);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(LAST_EDITION_STORAGE_KEY, lastEdition);
+    } catch {
+      // ignore storage errors
+    }
+  }, [lastEdition]);
   const [editionTab, setEditionTab] = useState<EditionTab>("play");
   const [updatesTab, setUpdatesTab] = useState<UpdatesSubTab>("patch_notes");
   const [modsInstanceId, setModsInstanceId] = useState<string | null>(null);
