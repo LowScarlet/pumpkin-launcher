@@ -895,6 +895,17 @@ pub async fn run_launch(
     };
     let server_target = normalize_server_addr(&instance.server_address);
 
+    // 2a. Seed default in-game `options.txt` (FOV, GUI Scale, Render Distance, etc.) on fresh instances
+    if let Ok(true) =
+        crate::config::ensure_default_game_options(&instance_dir, &config.default_game_options)
+        && let Ok(mut s) = inner.lock()
+    {
+        s.push_log(format!(
+            "[Options] options.txt default dibuat untuk instances/{} (FOV {}, GUI Scale {})",
+            instance.id, config.default_game_options.fov, config.default_game_options.gui_scale
+        ));
+    }
+
     // 2b. Sync offline skin Resource Pack (`PumpkinSkinCache.zip`):
     // Enable ONLY when offline (No Internet) OR Singleplayer (no server address);
     // automatically unload from options.txt for Online Multiplayer.

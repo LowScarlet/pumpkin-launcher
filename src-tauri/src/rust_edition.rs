@@ -1,29 +1,39 @@
-//! Native Rust Edition client management: GitHub Releases lookup/download,
-//! portable ZIP extraction, Horizon / custom binary detection, and process execution.
+//! Native Rust Edition client management (`horizon-rust/horizon` standalone game client
+//! via official Horizon Launch API 0.1.2, plus generic GitHub/local Rust Minecraft clients):
+//! cross-platform GitHub Releases lookup & extraction (Windows `.zip` & Linux `.tar.gz`),
+//! automatic `horizon-prepare` resource preparation with live JSON progress, Microsoft
+//! `--session-stdin` handover, and live console streaming.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use lighty_launcher::prelude::{EventBus, MicrosoftAuth, UserProfile};
 use reqwest::Client;
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 
 use crate::backend::{
     BackendInner, emit_inner_snapshot, resolve_minecraft_server_target,
+    sync_discord_presence_parts,
 };
 use crate::config::{
-    AuthMode, Edition, InstanceProfile, LauncherConfig, RustClientSource,
-    validate_offline_username,
+    AuthMode, Edition, InstanceProfile, KEYRING_SERVICE, LauncherConfig, RustClientSource,
+    load_ms_refresh_token_for, save_ms_refresh_token_for, validate_offline_username,
 };
+use crate::discord_rpc::{DiscordRpcManager, unix_now_secs};
 use crate::servers_dat::ensure_server_registered;
 
-const USER_AGENT: &str = "PumpkinLauncher/0.4.0 (https://pumpkinproject.my.id)";
+const USER_AGENT: &str = "PumpkinLauncher/1.0 (https://pumpkinproject.my.id)";
+const MOJANG_MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RustReleaseOption {
@@ -62,6 +72,30 @@ struct GitHubAssetRaw {
     size: u64,
 }
 
+#[derive(Debug, Deserialize)]
+struct HorizonPrepareLaunchApi {
+    minecraft: Option<String>,
+    java_major: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HorizonPrepareProgressLine {
+    message: Option<String>,
+    fraction: Option<f32>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MojangManifest {
+    versions: Vec<MojangManifestEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MojangManifestEntry {
+    id: String,
+    url: String,
+}
+
 fn http_client(timeout_secs: u64) -> anyhow::Result<Client> {
     Ok(Client::builder()
         .user_agent(USER_AGENT)
@@ -69,10 +103,14 @@ fn http_client(timeout_secs: u64) -> anyhow::Result<Client> {
         .build()?)
 }
 
-/// Fetches releases from `https://api.github.com/repos/{owner}/{repo}/releases` and picks Windows x64 assets.
+/// Fetches releases from `https://api.github.com/repos/{owner}/{repo}/releases` and picks
+/// standalone game assets matching the current OS (Windows x64 `.zip`/`.exe` or Linux x86_64 `.tar.gz`/`.zip`).
+/// For `horizon-rust/horizon`, automatically filters out `launcher@*`, `sdk-*`, and `mod-index-*` tags
+/// so only real standalone game client releases (`nightly`, `nightly-*`, `v*`) are returned.
 pub async fn fetch_github_releases(repo: &str) -> anyhow::Result<Vec<RustReleaseOption>> {
     let cleaned = normalize_repo_slug(repo)?;
-    let url = format!("https://api.github.com/repos/{cleaned}/releases?per_page=15");
+    let is_horizon_repo = cleaned.eq_ignore_ascii_case("horizon-rust/horizon");
+    let url = format!("https://api.github.com/repos/{cleaned}/releases?per_page=30");
     let resp = http_client(15)?.get(&url).send().await?;
     if !resp.status().is_success() {
         anyhow::bail!("GitHub Releases HTTP {} untuk repo {cleaned}", resp.status());
@@ -80,8 +118,12 @@ pub async fn fetch_github_releases(repo: &str) -> anyhow::Result<Vec<RustRelease
     let releases: Vec<GitHubReleaseRaw> = resp.json().await?;
     let mut out = Vec::new();
     for rel in releases {
-        if let Some(asset) = pick_windows_asset(&rel.assets) {
-            let is_zip = asset.name.to_lowercase().ends_with(".zip");
+        if is_horizon_repo && is_non_game_horizon_tag(&rel.tag_name) {
+            continue;
+        }
+        if let Some(asset) = pick_platform_asset(&rel.assets) {
+            let lower = asset.name.to_lowercase();
+            let is_zip = lower.ends_with(".zip") || lower.ends_with(".tar.gz");
             out.push(RustReleaseOption {
                 tag_name: rel.tag_name.clone(),
                 name: rel
@@ -100,6 +142,13 @@ pub async fn fetch_github_releases(repo: &str) -> anyhow::Result<Vec<RustRelease
     Ok(out)
 }
 
+fn is_non_game_horizon_tag(tag: &str) -> bool {
+    let lower = tag.trim().to_ascii_lowercase();
+    lower.starts_with("launcher@")
+        || lower.starts_with("sdk-")
+        || lower.starts_with("mod-index-")
+}
+
 fn normalize_repo_slug(raw: &str) -> anyhow::Result<String> {
     let trimmed = raw
         .trim()
@@ -109,38 +158,71 @@ fn normalize_repo_slug(raw: &str) -> anyhow::Result<String> {
         .trim_end_matches(".git");
     let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
     if parts.len() != 2 {
-        anyhow::bail!("Format repo GitHub harus 'owner/repo' (contoh: PommeMC/Client).");
+        anyhow::bail!("Format repo GitHub harus 'owner/repo' (contoh: horizon-rust/horizon).");
     }
     Ok(format!("{}/{}", parts[0], parts[1]))
 }
 
-fn pick_windows_asset(assets: &[GitHubAssetRaw]) -> Option<&GitHubAssetRaw> {
+fn pick_platform_asset(assets: &[GitHubAssetRaw]) -> Option<&GitHubAssetRaw> {
     let mut best: Option<(i32, &GitHubAssetRaw)> = None;
     for asset in assets {
         let lower = asset.name.to_lowercase();
-        if !(lower.ends_with(".zip") || lower.ends_with(".exe")) {
+        // Never pick server-only, source-only, launcher-only, or checksum files
+        if lower.contains("server")
+            || lower.contains("source")
+            || lower.contains("launcher")
+            || lower.ends_with(".sig")
+            || lower.ends_with(".json")
+            || lower.ends_with(".txt")
+        {
             continue;
         }
-        let is_win = lower.contains("win") || lower.ends_with(".exe");
-        if !is_win {
-            continue;
-        }
-        let mut score = 10;
-        if lower.contains("x64") || lower.contains("x86_64") || lower.contains("amd64") {
-            score += 20;
-        }
-        if lower.contains("arm64") || lower.contains("aarch64") {
-            score -= 15;
-        }
-        if lower.ends_with(".zip") {
-            // Prefer portable .zip over installer setup.exe
-            score += 30;
-        }
-        if lower.contains("setup") || lower.contains("installer") {
-            score -= 10;
-        }
-        if best.is_none_or(|(b, _)| score > b) {
-            best = Some((score, asset));
+
+        if cfg!(target_os = "windows") {
+            if !(lower.ends_with(".zip") || lower.ends_with(".exe")) {
+                continue;
+            }
+            let is_win = lower.contains("win") || lower.ends_with(".exe");
+            if !is_win {
+                continue;
+            }
+            let mut score = 10;
+            if lower.contains("x64") || lower.contains("x86_64") || lower.contains("amd64") {
+                score += 25;
+            }
+            if lower.contains("arm64") || lower.contains("aarch64") {
+                score -= 20;
+            }
+            if lower.ends_with(".zip") {
+                score += 30;
+            }
+            if lower.contains("setup") || lower.contains("installer") {
+                score -= 15;
+            }
+            if best.is_none_or(|(b, _)| score > b) {
+                best = Some((score, asset));
+            }
+        } else {
+            // Linux x86_64
+            if !(lower.ends_with(".tar.gz") || lower.ends_with(".zip")) {
+                continue;
+            }
+            if !lower.contains("linux") {
+                continue;
+            }
+            let mut score = 10;
+            if lower.contains("x86_64") || lower.contains("x64") || lower.contains("amd64") {
+                score += 25;
+            }
+            if lower.contains("musl") {
+                score -= 5; // Prefer glibc build on desktop Linux
+            }
+            if lower.ends_with(".tar.gz") {
+                score += 15;
+            }
+            if best.is_none_or(|(b, _)| score > b) {
+                best = Some((score, asset));
+            }
         }
     }
     best.map(|(_, a)| a)
@@ -180,26 +262,65 @@ pub fn find_installed_rust_binary(instance: &InstanceProfile) -> Option<PathBuf>
     }
 
     let mut candidates = Vec::new();
-    collect_exe_candidates(&bin_dir, 0, &mut candidates);
+    collect_binary_candidates(&bin_dir, 0, &mut candidates);
     candidates.sort_by_key(|p| {
         let name = p
             .file_name()
             .map(|n| n.to_string_lossy().to_lowercase())
             .unwrap_or_default();
-        let penalty = if name.contains("unins") || name.contains("crash") {
-            100
-        } else if name.contains("setup") || name.contains("installer") {
-            50
-        } else {
+        let rank = if name == "horizon-client.exe" || name == "horizon-client" {
             0
+        } else if name == "horizon.exe" || name == "horizon" {
+            1
+        } else if name.contains("client") && !name.contains("prepare") {
+            5
+        } else if name.contains("prepare")
+            || name.contains("server")
+            || name.contains("ctl")
+            || name.contains("unins")
+            || name.contains("crash")
+        {
+            100
+        } else if name.contains("setup") || name.contains("installer") || name.contains("launcher") {
+            80
+        } else {
+            20
         };
-        (penalty, name)
+        (rank, name)
     });
-    candidates.into_iter().next()
+    candidates
+        .into_iter()
+        .find(|p| {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            !name.contains("prepare") && !name.contains("unins")
+        })
 }
 
-fn collect_exe_candidates(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if depth > 2 {
+fn find_horizon_prepare_binary(exe_path: &Path, bin_dir: &Path) -> Option<PathBuf> {
+    let target_name = if cfg!(target_os = "windows") {
+        "horizon-prepare.exe"
+    } else {
+        "horizon-prepare"
+    };
+    if let Some(parent) = exe_path.parent() {
+        let beside = parent.join(target_name);
+        if beside.is_file() {
+            return Some(beside);
+        }
+    }
+    let mut candidates = Vec::new();
+    collect_binary_candidates(bin_dir, 0, &mut candidates);
+    candidates.into_iter().find(|p| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(target_name))
+    })
+}
+
+fn collect_binary_candidates(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 3 {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -208,18 +329,42 @@ fn collect_exe_candidates(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_exe_candidates(&path, depth + 1, out);
-        } else if path.is_file()
-            && path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-        {
-            out.push(path);
+            collect_binary_candidates(&path, depth + 1, out);
+        } else if path.is_file() {
+            if cfg!(target_os = "windows") {
+                if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+                {
+                    out.push(path);
+                }
+            } else {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                let known_bin = name == "horizon-client"
+                    || name == "horizon-prepare"
+                    || name == "horizon"
+                    || name == "pomme-client";
+                #[cfg(unix)]
+                let is_exec = {
+                    use std::os::unix::fs::PermissionsExt;
+                    path.metadata()
+                        .map(|m| m.permissions().mode() & 0o111 != 0)
+                        .unwrap_or(false)
+                };
+                #[cfg(not(unix))]
+                let is_exec = false;
+                if known_bin || (is_exec && !name.contains('.')) {
+                    out.push(path);
+                }
+            }
         }
     }
 }
 
-/// Downloads and extracts a Windows release from GitHub into `instances/<id>/bin/`.
+/// Downloads and extracts a release from GitHub into `instances/<id>/bin/`.
 pub async fn download_rust_release(
     app: &AppHandle,
     inner: &Arc<Mutex<BackendInner>>,
@@ -228,21 +373,24 @@ pub async fn download_rust_release(
     requested_tag: &str,
 ) -> anyhow::Result<PathBuf> {
     let releases = fetch_github_releases(repo).await?;
-    let selected = if !requested_tag.trim().is_empty() && requested_tag.trim() != "latest" {
+    let req = requested_tag.trim();
+    let selected = if !req.is_empty() && req != "latest" {
         releases
             .iter()
-            .find(|r| r.tag_name == requested_tag.trim())
+            .find(|r| r.tag_name == req)
+            .or_else(|| releases.iter().find(|r| r.tag_name == "nightly"))
             .or_else(|| releases.iter().find(|r| !r.prerelease))
             .or_else(|| releases.first())
     } else {
         releases
             .iter()
-            .find(|r| !r.prerelease)
+            .find(|r| r.tag_name == "nightly")
+            .or_else(|| releases.iter().find(|r| !r.prerelease))
             .or_else(|| releases.first())
     }
     .ok_or_else(|| {
         anyhow::anyhow!(
-            "Tidak ditemukan rilis Windows (.zip/.exe) di GitHub repo '{repo}'."
+            "Tidak ditemukan rilis game client untuk sistem operasi ini di GitHub repo '{repo}'."
         )
     })?;
 
@@ -293,11 +441,12 @@ pub async fn download_rust_release(
     file.flush()?;
     drop(file);
 
-    if selected.is_zip {
+    let lower_asset = selected.asset_name.to_lowercase();
+    if lower_asset.ends_with(".zip") {
         if let Ok(mut s) = inner.lock() {
             s.phase = format!("Mengekstrak {}...", selected.asset_name);
             s.progress = None;
-            s.push_log(format!("[Rust] Mengekstrak arsip ke {}...", bin_dir.display()));
+            s.push_log(format!("[Rust] Mengekstrak ZIP ke {}...", bin_dir.display()));
         }
         emit_inner_snapshot(inner, app);
 
@@ -306,15 +455,48 @@ pub async fn download_rust_release(
         tokio::task::spawn_blocking(move || extract_zip_archive(&zip_path, &extract_dir))
             .await??;
         let _ = std::fs::remove_file(&temp_path);
+    } else if lower_asset.ends_with(".tar.gz") {
+        if let Ok(mut s) = inner.lock() {
+            s.phase = format!("Mengekstrak {}...", selected.asset_name);
+            s.progress = None;
+            s.push_log(format!("[Rust] Mengekstrak tar.gz ke {}...", bin_dir.display()));
+        }
+        emit_inner_snapshot(inner, app);
+
+        let status = Command::new("tar")
+            .args([
+                "-xzf",
+                &temp_path.display().to_string(),
+                "-C",
+                &bin_dir.display().to_string(),
+            ])
+            .status()
+            .await?;
+        let _ = std::fs::remove_file(&temp_path);
+        if !status.success() {
+            anyhow::bail!("Gagal mengekstrak arsip .tar.gz (exit {status}).");
+        }
     }
 
     let mut probe = InstanceProfile::default_rust_pumpkincraft();
     probe.id = instance_id.to_string();
     let exe = find_installed_rust_binary(&probe)
-        .ok_or_else(|| anyhow::anyhow!("File .exe tidak ditemukan setelah ekstraksi di bin/."))?;
+        .ok_or_else(|| anyhow::anyhow!("File executable client tidak ditemukan setelah ekstraksi di bin/."))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755));
+        if let Some(prep) = find_horizon_prepare_binary(&exe, &bin_dir) {
+            let _ = std::fs::set_permissions(&prep, std::fs::Permissions::from_mode(0o755));
+        }
+    }
 
     if let Ok(mut s) = inner.lock() {
-        s.phase = format!("Rust client siap: {}", exe.file_name().unwrap_or_default().to_string_lossy());
+        s.phase = format!(
+            "Rust client siap: {}",
+            exe.file_name().unwrap_or_default().to_string_lossy()
+        );
         s.progress = None;
         s.push_log(format!("[Rust] Binary siap: {}", exe.display()));
     }
@@ -345,10 +527,566 @@ fn extract_zip_archive(zip_path: &Path, dst_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Downloads a file over HTTPS to `dst` if it does not already exist on disk.
+async fn ensure_downloaded(url: &str, dst: &Path) -> anyhow::Result<()> {
+    if dst.is_file() && dst.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let resp = http_client(180)?.get(url).send().await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("Gagal unduh {} (HTTP {})", url, resp.status());
+    }
+    let bytes = resp.bytes().await?;
+    let tmp = dst.with_extension("part");
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, dst)?;
+    Ok(())
+}
+
+/// Finds a locally installed Java home directory under `LauncherConfig::java_dir()` (or `JAVA_HOME`).
+fn find_java_home_for_horizon(preferred_major: Option<u32>) -> Option<PathBuf> {
+    let java_exe_name = if cfg!(target_os = "windows") {
+        "java.exe"
+    } else {
+        "java"
+    };
+
+    let mut homes: Vec<PathBuf> = Vec::new();
+    let jre_root = LauncherConfig::java_dir();
+    if jre_root.is_dir() {
+        fn scan(dir: &Path, depth: usize, exe_name: &str, out: &mut Vec<PathBuf>) {
+            if depth > 4 {
+                return;
+            }
+            if dir.join("bin").join(exe_name).is_file() {
+                out.push(dir.to_path_buf());
+                return;
+            }
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for e in entries.flatten() {
+                    if e.path().is_dir() {
+                        scan(&e.path(), depth + 1, exe_name, out);
+                    }
+                }
+            }
+        }
+        scan(&jre_root, 0, java_exe_name, &mut homes);
+    }
+
+    if let Some(major) = preferred_major {
+        let needle = major.to_string();
+        if let Some(hit) = homes
+            .iter()
+            .find(|h| h.to_string_lossy().contains(&needle))
+        {
+            return Some(hit.clone());
+        }
+    }
+    if let Some(first) = homes.into_iter().next() {
+        return Some(first);
+    }
+    if let Ok(env_home) = std::env::var("JAVA_HOME") {
+        let p = PathBuf::from(env_home);
+        if p.join("bin").join(java_exe_name).is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[derive(Debug, Deserialize)]
+struct ResearchLockFile {
+    minecraft: Option<ResearchLockMinecraft>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResearchLockMinecraft {
+    version: Option<String>,
+    manifest_sha1: Option<String>,
+    java_major: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MojangAssetIndexDoc {
+    objects: HashMap<String, MojangAssetObj>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MojangAssetObj {
+    hash: String,
+}
+
+fn library_allowed_for_current_os(lib: &serde_json::Value) -> bool {
+    let Some(rules) = lib.get("rules").and_then(|r| r.as_array()) else {
+        return true;
+    };
+    if rules.is_empty() {
+        return true;
+    }
+    let current_os = if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "osx"
+    } else {
+        "linux"
+    };
+    let mut allowed = false;
+    for rule in rules {
+        let action = rule.get("action").and_then(|a| a.as_str()).unwrap_or("allow");
+        let os_match = match rule.get("os").and_then(|o| o.get("name")).and_then(|n| n.as_str()) {
+            Some(name) => name == current_os,
+            None => true,
+        };
+        if os_match {
+            allowed = action == "allow";
+        }
+    }
+    allowed
+}
+
+#[cfg(target_os = "windows")]
+fn apply_no_window(cmd: &mut Command) {
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_no_window(_cmd: &mut Command) {}
+
+/// Runs `horizon-prepare` once per Minecraft version so `horizon-client --resources` has
+/// verified vanilla tables, textures, and sounds. Uses `research-lock.json` pinned manifest SHA-1
+/// and concurrently downloads missing libraries/assets (reusing local Java instance caches).
+async fn ensure_horizon_resources_prepared(
+    app: &AppHandle,
+    inner: &Arc<Mutex<BackendInner>>,
+    prepare_bin: &Path,
+    fallback_mc_version: &str,
+) -> anyhow::Result<PathBuf> {
+    let prep_dir = prepare_bin
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+
+    // 1. Read `research-lock.json` beside `horizon-prepare` + query `--launch-api`
+    let lock_mc = std::fs::read_to_string(prep_dir.join("research-lock.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ResearchLockFile>(&raw).ok())
+        .and_then(|l| l.minecraft);
+
+    let mut api_cmd = Command::new(prepare_bin);
+    api_cmd.current_dir(&prep_dir).arg("--launch-api");
+    apply_no_window(&mut api_cmd);
+    let api_out = api_cmd.output().await;
+    let (pinned_mc, java_major) = match api_out {
+        Ok(o) if o.status.success() => {
+            let parsed = serde_json::from_slice::<HorizonPrepareLaunchApi>(&o.stdout).ok();
+            let mc = parsed
+                .as_ref()
+                .and_then(|p| p.minecraft.clone())
+                .or_else(|| lock_mc.as_ref().and_then(|m| m.version.clone()))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| fallback_mc_version.to_string());
+            let jv = parsed
+                .and_then(|p| p.java_major)
+                .or_else(|| lock_mc.as_ref().and_then(|m| m.java_major));
+            (mc, jv)
+        }
+        _ => (
+            lock_mc
+                .as_ref()
+                .and_then(|m| m.version.clone())
+                .unwrap_or_else(|| fallback_mc_version.to_string()),
+            lock_mc.as_ref().and_then(|m| m.java_major),
+        ),
+    };
+    let pinned_manifest_sha1 = lock_mc
+        .as_ref()
+        .and_then(|m| m.manifest_sha1.clone())
+        .filter(|s| s.len() == 40);
+
+    let horizon_cache = LauncherConfig::horizon_cache_dir();
+    let prepared_dir = horizon_cache.join("resources").join(&pinned_mc);
+    std::fs::create_dir_all(&prepared_dir)?;
+
+    // 2. Fast path: check if already prepared and up-to-date
+    let mut check_cmd = Command::new(prepare_bin);
+    check_cmd
+        .current_dir(&prep_dir)
+        .args(["--check", "--output", &prepared_dir.display().to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    apply_no_window(&mut check_cmd);
+    let check_ok = check_cmd.status().await.is_ok_and(|s| s.success());
+    if check_ok {
+        if let Ok(mut s) = inner.lock() {
+            s.push_log(format!(
+                "[Horizon] Resource MC {pinned_mc} sudah siap ({}).",
+                prepared_dir.display()
+            ));
+        }
+        return Ok(prepared_dir);
+    }
+
+    // 3. Download exact pinned Mojang version.json, client.jar, server.jar, libraries & assets
+    if let Ok(mut s) = inner.lock() {
+        s.phase = format!("Menyiapkan file Minecraft {pinned_mc} untuk Horizon...");
+        s.progress = Some(0.03);
+        s.push_log(format!(
+            "[Horizon] Menyiapkan aset & resource Minecraft {pinned_mc} (hanya sekali)..."
+        ));
+    }
+    emit_inner_snapshot(inner, app);
+
+    let mc_staging = horizon_cache.join(format!("mc-{pinned_mc}"));
+    let libraries_dir = mc_staging.join("libraries");
+    let assets_dir = mc_staging.join("assets");
+    std::fs::create_dir_all(&libraries_dir)?;
+    std::fs::create_dir_all(assets_dir.join("indexes"))?;
+    std::fs::create_dir_all(assets_dir.join("objects"))?;
+
+    let version_json_path = mc_staging.join(format!("{pinned_mc}.json"));
+    if let Some(ref sha1) = pinned_manifest_sha1 {
+        let pinned_url = format!("https://piston-meta.mojang.com/v1/packages/{sha1}/{pinned_mc}.json");
+        // Always refresh if file doesn't exist or doesn't match expected pinned manifest
+        let resp = http_client(30)?.get(&pinned_url).send().await?.error_for_status()?;
+        let bytes = resp.bytes().await?;
+        std::fs::write(&version_json_path, &bytes)?;
+    } else if !version_json_path.is_file() {
+        let manifest: MojangManifest = http_client(20)?
+            .get(MOJANG_MANIFEST_URL)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let ver_entry = manifest
+            .versions
+            .into_iter()
+            .find(|v| v.id == pinned_mc)
+            .ok_or_else(|| {
+                anyhow::anyhow!("Versi Minecraft {pinned_mc} tidak ditemukan di Mojang.")
+            })?;
+        ensure_downloaded(&ver_entry.url, &version_json_path).await?;
+    }
+
+    let ver_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&version_json_path)?)?;
+
+    let client_url = ver_json["downloads"]["client"]["url"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("URL client.jar tidak ditemukan di version JSON."))?;
+    let server_url = ver_json["downloads"]["server"]["url"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("URL server.jar tidak ditemukan di version JSON."))?;
+
+    let client_jar_path = mc_staging.join(format!("{pinned_mc}.jar"));
+    let server_jar_path = mc_staging.join(format!("server-{pinned_mc}.jar"));
+
+    if let Ok(mut s) = inner.lock() {
+        s.phase = format!("Mengunduh client & server jar MC {pinned_mc}...");
+        s.progress = Some(0.08);
+    }
+    emit_inner_snapshot(inner, app);
+    ensure_downloaded(client_url, &client_jar_path).await?;
+    ensure_downloaded(server_url, &server_jar_path).await?;
+
+    // 3b. Concurrently download Maven libraries listed in version.json
+    let mut lib_jobs: Vec<(String, PathBuf)> = Vec::new();
+    if let Some(libs) = ver_json.get("libraries").and_then(|l| l.as_array()) {
+        for lib in libs {
+            if !library_allowed_for_current_os(lib) {
+                continue;
+            }
+            if let Some(art) = lib.get("downloads").and_then(|d| d.get("artifact"))
+                && let (Some(rel_path), Some(url)) = (
+                    art.get("path").and_then(|p| p.as_str()),
+                    art.get("url").and_then(|u| u.as_str()),
+                )
+            {
+                let dst = libraries_dir.join(rel_path);
+                if !dst.is_file() {
+                    lib_jobs.push((url.to_string(), dst));
+                }
+            }
+        }
+    }
+
+    if !lib_jobs.is_empty() {
+        let total_libs = lib_jobs.len();
+        if let Ok(mut s) = inner.lock() {
+            s.phase = format!("Mengunduh libraries MC {pinned_mc} (0/{total_libs})...");
+            s.progress = Some(0.12);
+            s.push_log(format!(
+                "[Horizon] Mengunduh {total_libs} library Maven MC {pinned_mc}..."
+            ));
+        }
+        emit_inner_snapshot(inner, app);
+
+        let dl_client = Arc::new(http_client(60)?);
+        let sem = Arc::new(Semaphore::new(10));
+        let done_count = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(total_libs);
+        for (url, dst) in lib_jobs {
+            let c = Arc::clone(&dl_client);
+            let sm = Arc::clone(&sem);
+            let dc = Arc::clone(&done_count);
+            let log_inner = Arc::clone(inner);
+            let log_app = app.clone();
+            let mc_label = pinned_mc.clone();
+            handles.push(tokio::spawn(async move {
+                let _permit = sm.acquire().await.ok();
+                if let Some(parent) = dst.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let resp = c.get(&url).send().await?.error_for_status()?;
+                let bytes = resp.bytes().await?;
+                let tmp = dst.with_extension("part");
+                std::fs::write(&tmp, &bytes)?;
+                std::fs::rename(&tmp, &dst)?;
+                let finished = dc.fetch_add(1, Ordering::Relaxed) + 1;
+                if finished % 5 == 0 || finished == total_libs {
+                    if let Ok(mut s) = log_inner.lock() {
+                        s.phase =
+                            format!("Mengunduh libraries MC {mc_label} ({finished}/{total_libs})...");
+                        s.progress = Some(0.12 + (finished as f32 / total_libs as f32) * 0.13);
+                    }
+                    emit_inner_snapshot(&log_inner, &log_app);
+                }
+                Ok::<(), anyhow::Error>(())
+            }));
+        }
+        for h in handles {
+            h.await??;
+        }
+    }
+
+    // 3c. Download asset index & missing asset objects (reusing any existing local instance caches)
+    if let (Some(asset_id), Some(asset_url)) = (
+        ver_json["assetIndex"]["id"].as_str(),
+        ver_json["assetIndex"]["url"].as_str(),
+    ) {
+        let index_path = assets_dir.join("indexes").join(format!("{asset_id}.json"));
+        ensure_downloaded(asset_url, &index_path).await?;
+        let index_doc: MojangAssetIndexDoc =
+            serde_json::from_slice(&std::fs::read(&index_path)?)?;
+
+        // Collect existing local object stores from portable Java instances for instant local copy
+        let mut existing_obj_dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(LauncherConfig::instances_dir()) {
+            for e in entries.flatten() {
+                let obj = e.path().join("assets").join("objects");
+                if obj.is_dir() {
+                    existing_obj_dirs.push(obj);
+                }
+            }
+        }
+
+        let mut asset_jobs: Vec<(String, PathBuf)> = Vec::new();
+        let mut seen_hashes = std::collections::HashSet::new();
+        for obj in index_doc.objects.values() {
+            if obj.hash.len() < 4 || !seen_hashes.insert(obj.hash.clone()) {
+                continue;
+            }
+            let prefix = &obj.hash[..2];
+            let dst = assets_dir.join("objects").join(prefix).join(&obj.hash);
+            if dst.is_file() {
+                continue;
+            }
+            if let Some(src) = existing_obj_dirs
+                .iter()
+                .map(|d| d.join(prefix).join(&obj.hash))
+                .find(|p| p.is_file())
+            {
+                if let Some(parent) = dst.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::copy(&src, &dst).is_ok() {
+                    continue;
+                }
+            }
+            let url = format!("https://resources.download.minecraft.net/{prefix}/{}", obj.hash);
+            asset_jobs.push((url, dst));
+        }
+
+        if !asset_jobs.is_empty() {
+            let total_assets = asset_jobs.len();
+            if let Ok(mut s) = inner.lock() {
+                s.phase = format!("Mengunduh aset suara/tekstur MC {pinned_mc} (0/{total_assets})...");
+                s.progress = Some(0.25);
+                s.push_log(format!(
+                    "[Horizon] Mengunduh {total_assets} file aset MC {pinned_mc}..."
+                ));
+            }
+            emit_inner_snapshot(inner, app);
+
+            let dl_client = Arc::new(http_client(60)?);
+            let sem = Arc::new(Semaphore::new(16));
+            let done_count = Arc::new(AtomicUsize::new(0));
+            let mut handles = Vec::with_capacity(total_assets);
+            for (url, dst) in asset_jobs {
+                let c = Arc::clone(&dl_client);
+                let sm = Arc::clone(&sem);
+                let dc = Arc::clone(&done_count);
+                let log_inner = Arc::clone(inner);
+                let log_app = app.clone();
+                let mc_label = pinned_mc.clone();
+                handles.push(tokio::spawn(async move {
+                    let _permit = sm.acquire().await.ok();
+                    if let Some(parent) = dst.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let resp = c.get(&url).send().await?.error_for_status()?;
+                    let bytes = resp.bytes().await?;
+                    let tmp = dst.with_extension("part");
+                    std::fs::write(&tmp, &bytes)?;
+                    std::fs::rename(&tmp, &dst)?;
+                    let finished = dc.fetch_add(1, Ordering::Relaxed) + 1;
+                    if finished % 40 == 0 || finished == total_assets {
+                        if let Ok(mut s) = log_inner.lock() {
+                            s.phase = format!(
+                                "Mengunduh aset MC {mc_label} ({finished}/{total_assets})..."
+                            );
+                            s.progress =
+                                Some(0.25 + (finished as f32 / total_assets as f32) * 0.20);
+                        }
+                        emit_inner_snapshot(&log_inner, &log_app);
+                    }
+                    Ok::<(), anyhow::Error>(())
+                }));
+            }
+            for h in handles {
+                h.await??;
+            }
+        }
+    }
+
+    let java_home = find_java_home_for_horizon(java_major);
+
+    // 4. Run `horizon-prepare --prepare --output <prepared_dir> --complete --progress json`
+    if let Ok(mut s) = inner.lock() {
+        s.phase = format!("Membangun resource Horizon MC {pinned_mc}...");
+        s.progress = Some(0.46);
+        s.push_log("[Horizon] Menjalankan horizon-prepare (hanya sekali, ~1 menit)...");
+    }
+    emit_inner_snapshot(inner, app);
+
+    let mut prep_cmd = Command::new(prepare_bin);
+    prep_cmd
+        .current_dir(&prep_dir)
+        .args([
+            "--prepare",
+            "--output",
+            &prepared_dir.display().to_string(),
+            "--complete",
+            "--progress",
+            "json",
+            "--version-json",
+            &version_json_path.display().to_string(),
+            "--client-jar",
+            &client_jar_path.display().to_string(),
+            "--server-jar",
+            &server_jar_path.display().to_string(),
+            "--libraries-dir",
+            &libraries_dir.display().to_string(),
+            "--assets-dir",
+            &assets_dir.display().to_string(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if let Some(ref jh) = java_home {
+        prep_cmd.args(["--java-home", &jh.display().to_string()]);
+    }
+
+    apply_no_window(&mut prep_cmd);
+
+    let mut child = prep_cmd
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("Gagal menjalankan horizon-prepare: {e}"))?;
+
+    let mut last_prepare_error: Option<String> = None;
+
+    if let Some(stderr) = child.stderr.take() {
+        let log_inner = Arc::clone(inner);
+        let log_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(mut s) = log_inner.lock() {
+                    s.push_log(format!("[Horizon/PREP] {line}"));
+                }
+                emit_inner_snapshot(&log_inner, &log_app);
+            }
+        });
+    }
+
+    if let Some(stdout) = child.stdout.take() {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(ev) = serde_json::from_str::<HorizonPrepareProgressLine>(&line) {
+                if let Some(err) = ev.error {
+                    last_prepare_error = Some(err.clone());
+                    if let Ok(mut s) = inner.lock() {
+                        s.push_log(format!("[Horizon/ERR] {err}"));
+                    }
+                }
+                if let Some(msg) = ev.message
+                    && let Ok(mut s) = inner.lock()
+                {
+                    s.phase = format!("Horizon Prepare: {msg}");
+                    s.push_log(format!("[Horizon] {msg}"));
+                }
+                if let Some(frac) = ev.fraction
+                    && let Ok(mut s) = inner.lock()
+                {
+                    s.progress = Some((0.46 + frac.clamp(0.0, 1.0) * 0.53).min(0.99));
+                }
+                emit_inner_snapshot(inner, app);
+            }
+        }
+    }
+
+    let status = child.wait().await?;
+    if !status.success() {
+        let detail = last_prepare_error.unwrap_or_else(|| format!("exit code {status}"));
+        anyhow::bail!(
+            "horizon-prepare gagal menyiapkan resource MC {pinned_mc}: {detail}"
+        );
+    }
+
+    Ok(prepared_dir)
+}
+
+/// Extracts a raw Minecraft access token from a `UserProfile` (handling both in-memory
+/// `SecretString` and OS keychain `TokenHandle`).
+fn resolve_profile_access_token(profile: &UserProfile) -> Option<String> {
+    if let Some(ref secret) = profile.access_token {
+        let tok = secret.expose_secret().trim();
+        if !tok.is_empty() {
+            return Some(tok.to_string());
+        }
+    }
+    if let Some(ref handle) = profile.token_handle
+        && let Ok(secret) = handle.read()
+    {
+        let tok = secret.expose_secret().trim();
+        if !tok.is_empty() {
+            return Some(tok.to_string());
+        }
+    }
+    None
+}
+
 /// Launches a Rust Edition instance as a native process, streaming logs to Live Console.
 pub async fn run_rust_launch(
     app: AppHandle,
+    config_state: Arc<Mutex<LauncherConfig>>,
     inner: Arc<Mutex<BackendInner>>,
+    discord_rpc: Arc<Mutex<Option<Arc<DiscordRpcManager>>>>,
+    event_bus: EventBus,
     config: LauncherConfig,
     instance: InstanceProfile,
 ) {
@@ -359,6 +1097,7 @@ pub async fn run_rust_launch(
         s.busy = true;
         s.running_instance_id = Some(instance.id.clone());
         s.running_edition = Some(Edition::Rust);
+        s.running_native_child = true;
         s.last_error = None;
         s.progress = None;
         s.downloaded_bytes = 0;
@@ -370,6 +1109,7 @@ pub async fn run_rust_launch(
         ));
     }
     emit_inner_snapshot(&inner, &app);
+    sync_discord_presence_parts(&config_state, &inner, &discord_rpc);
 
     let Some(active_account) = config.active_account().cloned() else {
         finish_rust_error(
@@ -377,25 +1117,72 @@ pub async fn run_rust_launch(
             &app,
             "Belum ada akun terdaftar. Daftarkan minimal 1 akun terlebih dahulu.",
         );
+        sync_discord_presence_parts(&config_state, &inner, &discord_rpc);
         return;
     };
-    let (username, ms_uuid, ms_access_token) = match active_account.kind {
+
+    // Resolve account credentials (refreshing Microsoft token silently if needed)
+    let (username, ms_uuid, ms_access_token, ms_xuid) = match active_account.kind {
         AuthMode::Offline => {
             let name = active_account.username.trim();
             if let Err(msg) = validate_offline_username(name) {
                 finish_rust_error(&inner, &app, msg);
+                sync_discord_presence_parts(&config_state, &inner, &discord_rpc);
                 return;
             }
-            (name.to_string(), None, None)
+            (name.to_string(), None, None, None)
         }
         AuthMode::Microsoft => {
-            let ms = inner
+            let cached = inner
                 .lock()
                 .ok()
                 .and_then(|s| s.ms_profiles.get(&active_account.id).cloned());
-            match ms {
-                Some(p) => (p.username, Some(p.uuid), p.access_token),
-                None => (active_account.username, active_account.uuid, None),
+            let resolved_profile = if let Some(p) = cached {
+                Some(p)
+            } else {
+                let client_id = config.effective_microsoft_client_id();
+                if !client_id.trim().is_empty()
+                    && let Some(refresh_secret) = load_ms_refresh_token_for(&active_account.id)
+                {
+                    let mut auth =
+                        MicrosoftAuth::new(client_id.trim()).with_keyring(KEYRING_SERVICE);
+                    match auth
+                        .authenticate_with_refresh_token(&refresh_secret, Some(&event_bus))
+                        .await
+                    {
+                        Ok(p) => {
+                            if let lighty_launcher::prelude::AuthProvider::Microsoft {
+                                refresh_token: Some(ref rt),
+                                ..
+                            } = p.provider
+                            {
+                                let _ = save_ms_refresh_token_for(&active_account.id, rt);
+                            }
+                            if let Ok(mut s) = inner.lock() {
+                                s.ms_profiles.insert(active_account.id.clone(), p.clone());
+                            }
+                            Some(p)
+                        }
+                        Err(err) => {
+                            if let Ok(mut s) = inner.lock() {
+                                s.push_log(format!(
+                                    "[Horizon/AUTH] Gagal refresh sesi Microsoft: {err}"
+                                ));
+                            }
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            };
+
+            match resolved_profile {
+                Some(p) => {
+                    let tok = resolve_profile_access_token(&p);
+                    (p.username, Some(p.uuid), tok, p.xuid)
+                }
+                None => (active_account.username, active_account.uuid, None, None),
             }
         }
     };
@@ -405,22 +1192,41 @@ pub async fn run_rust_launch(
     let _ = std::fs::create_dir_all(&instance_dir);
     let _ = std::fs::create_dir_all(&bin_dir);
 
+    // Seed default in-game `options.txt` (FOV, GUI Scale, Render Distance, etc.) on fresh instances
+    if let Ok(true) =
+        crate::config::ensure_default_game_options(&instance_dir, &config.default_game_options)
+        && let Ok(mut s) = inner.lock()
+    {
+        s.push_log(format!(
+            "[Options] options.txt default dibuat untuk instances/{} (FOV {}, GUI Scale {})",
+            instance.id, config.default_game_options.fov, config.default_game_options.gui_scale
+        ));
+    }
+
+    let raw_server_addr = {
+        let trimmed = instance.server_address.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
     let server_target = resolve_minecraft_server_target(&instance.server_address)
         .await
         .map(|r| r.connect_addr());
     if instance.auto_register_server
-        && let Some(ref addr) = server_target
+        && let Some(ref display_addr) = raw_server_addr
     {
         let label = if instance.is_default {
             "PumpkinCraft"
         } else {
             instance.name.as_str()
         };
-        if let Ok(true) = ensure_server_registered(&instance_dir, label, addr)
+        if let Ok(true) = ensure_server_registered(&instance_dir, label, display_addr)
             && let Ok(mut s) = inner.lock()
         {
             s.push_log(format!(
-                "[Servers] Server '{addr}' didaftarkan ke instances/{}/servers.dat",
+                "[Servers] Server '{display_addr}' didaftarkan ke instances/{}/servers.dat",
                 instance.id
             ));
         }
@@ -431,19 +1237,16 @@ pub async fn run_rust_launch(
         Some(p) => p,
         None => match instance.rust_source {
             RustClientSource::GitHubRelease => {
-                if instance.rust_github_repo.trim().is_empty() {
-                    finish_rust_error(
-                        &inner,
-                        &app,
-                        "Repo GitHub belum diisi. Buka Instances → Edit untuk mengatur repo.",
-                    );
-                    return;
-                }
+                let repo = if instance.rust_github_repo.trim().is_empty() {
+                    crate::config::DEFAULT_HORIZON_REPO
+                } else {
+                    instance.rust_github_repo.trim()
+                };
                 match download_rust_release(
                     &app,
                     &inner,
                     &instance.id,
-                    &instance.rust_github_repo,
+                    repo,
                     &instance.rust_release_tag,
                 )
                 .await
@@ -451,44 +1254,117 @@ pub async fn run_rust_launch(
                     Ok(p) => p,
                     Err(err) => {
                         finish_rust_error(&inner, &app, &format!("Gagal unduh Rust client: {err}"));
+                        sync_discord_presence_parts(&config_state, &inner, &discord_rpc);
                         return;
                     }
                 }
             }
             RustClientSource::Horizon => {
-                finish_rust_error(
-                    &inner,
+                match download_rust_release(
                     &app,
-                    &format!(
-                        "Binary Horizon belum terpasang. Unduh Horizon di playhorizon.dev/download lalu letakkan file .exe di instances/{}/bin/ (atau arahkan path .exe / ubah sumber ke PommeMC/Client di tab Instances → Edit).",
-                        instance.id
-                    ),
-                );
-                return;
+                    &inner,
+                    &instance.id,
+                    crate::config::DEFAULT_HORIZON_REPO,
+                    crate::config::DEFAULT_HORIZON_TAG,
+                )
+                .await
+                {
+                    Ok(p) => p,
+                    Err(err) => {
+                        finish_rust_error(&inner, &app, &format!("Gagal unduh Horizon: {err}"));
+                        sync_discord_presence_parts(&config_state, &inner, &discord_rpc);
+                        return;
+                    }
+                }
             }
             RustClientSource::LocalBinary => {
                 finish_rust_error(
                     &inner,
                     &app,
                     &format!(
-                        "File executable Rust (.exe) belum ditemukan. Atur path .exe di tab Instances → Edit atau letakkan di instances/{}/bin/.",
+                        "File executable Rust belum ditemukan. Atur path binary di tab Instances → Edit atau letakkan di instances/{}/bin/.",
                         instance.id
                     ),
                 );
+                sync_discord_presence_parts(&config_state, &inner, &discord_rpc);
                 return;
             }
         },
     };
 
+    let exe_lower = exe_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let is_horizon_game = exe_lower.contains("horizon") && !exe_lower.contains("launcher");
+
+    // If launching Horizon standalone game client, ensure resources are prepared first
+    let prepared_resources_dir = if is_horizon_game
+        && let Some(prep_bin) = find_horizon_prepare_binary(&exe_path, &bin_dir)
+    {
+        match ensure_horizon_resources_prepared(&app, &inner, &prep_bin, &instance.minecraft_version)
+            .await
+        {
+            Ok(dir) => Some(dir),
+            Err(err) => {
+                finish_rust_error(&inner, &app, &err.to_string());
+                sync_discord_presence_parts(&config_state, &inner, &discord_rpc);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut session_stdin_json: Option<String> = None;
     let mut args = build_client_default_args(
         &exe_path,
         &instance,
         &username,
         ms_uuid.as_deref(),
-        ms_access_token.as_ref().map(|t| t.expose_secret()),
+        ms_access_token.as_deref(),
         server_target.as_deref(),
         &instance_dir,
+        prepared_resources_dir.as_deref(),
     );
+
+    if is_horizon_game {
+        // Keep Horizon's cached offline player name in sync with the active launcher account
+        // so Horizon never falls back to a random generated `PlayerXXXX` name.
+        if !username.trim().is_empty() {
+            let _ = std::fs::write(
+                instance_dir.join("horizon-player.txt"),
+                format!("name:{}\n", username.trim()),
+            );
+        }
+
+        if let (Some(u), Some(tok)) = (ms_uuid.as_deref(), ms_access_token.as_deref()) {
+            let mut payload = serde_json::json!({
+                "name": username,
+                "uuid": u,
+                "access_token": tok,
+                "user_type": "msa",
+            });
+            if let Some(ref xuid) = ms_xuid
+                && !xuid.trim().is_empty()
+            {
+                payload["xuid"] = serde_json::Value::String(xuid.clone());
+            }
+            args.push("--session-stdin".to_string());
+            session_stdin_json = Some(payload.to_string());
+        } else {
+            if !username.trim().is_empty() {
+                args.push("--name".to_string());
+                args.push(username.trim().to_string());
+            }
+            if let Ok(mut s) = inner.lock() {
+                s.push_log(format!(
+                    "[Horizon] Menggunakan username '{username}' (mode offline/cracked). Login akun Microsoft Premium untuk masuk server online-mode."
+                ));
+            }
+        }
+    }
+
     args.extend(parse_launch_args(
         &instance.rust_launch_args,
         &username,
@@ -497,7 +1373,10 @@ pub async fn run_rust_launch(
     ));
 
     if let Ok(mut s) = inner.lock() {
-        s.phase = format!("Menjalankan {}...", exe_path.file_name().unwrap_or_default().to_string_lossy());
+        s.phase = format!(
+            "Menjalankan {}...",
+            exe_path.file_name().unwrap_or_default().to_string_lossy()
+        );
         s.push_log(format!("[Rust] Menjalankan: {} {:?}", exe_path.display(), args));
     }
     emit_inner_snapshot(&inner, &app);
@@ -509,6 +1388,11 @@ pub async fn run_rust_launch(
         .env("PUMPKINCRAFT_GAME_DIR", &instance_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    apply_no_window(&mut cmd);
+
+    if session_stdin_json.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
 
     if let Some(ref addr) = server_target {
         cmd.env("PUMPKINCRAFT_SERVER", addr);
@@ -518,15 +1402,25 @@ pub async fn run_rust_launch(
         Ok(c) => c,
         Err(err) => {
             finish_rust_error(&inner, &app, &format!("Gagal menjalankan binary Rust: {err}"));
+            sync_discord_presence_parts(&config_state, &inner, &discord_rpc);
             return;
         }
     };
+
+    // Deliver Microsoft session JSON over stdin and close EOF immediately (Horizon Launch API 0.1.2)
+    if let Some(json_payload) = session_stdin_json
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let _ = stdin.write_all(json_payload.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
 
     let pid = child.id().unwrap_or(0);
     if let Ok(mut s) = inner.lock() {
         s.busy = false;
         s.progress = None;
         s.running_pid = (pid > 0).then_some(pid);
+        s.game_started_at = Some(unix_now_secs());
         s.phase = format!("Rust Edition berjalan (PID {pid})");
         s.push_log(format!("[Rust] Proses berjalan (PID {pid})"));
         if config.close_on_launch {
@@ -542,6 +1436,7 @@ pub async fn run_rust_launch(
         }
     }
     emit_inner_snapshot(&inner, &app);
+    sync_discord_presence_parts(&config_state, &inner, &discord_rpc);
 
     if let Some(stdout) = child.stdout.take() {
         let log_inner = Arc::clone(&inner);
@@ -577,6 +1472,9 @@ pub async fn run_rust_launch(
             s.running_pid = None;
             s.running_instance_id = None;
             s.running_edition = None;
+            s.running_native_child = false;
+            s.game_started_at = None;
+            s.in_game_status = None;
         }
         match status {
             Ok(code) => {
@@ -594,16 +1492,17 @@ pub async fn run_rust_launch(
         }
     }
     emit_inner_snapshot(&inner, &app);
+    sync_discord_presence_parts(&config_state, &inner, &discord_rpc);
     crate::backend::restore_main_window(&app);
 }
 
 pub async fn stop_native_process(pid: u32) -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     {
-        let status = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .status()
-            .await?;
+        let mut kill_cmd = Command::new("taskkill");
+        kill_cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
+        apply_no_window(&mut kill_cmd);
+        let status = kill_cmd.status().await?;
         if !status.success() {
             anyhow::bail!("taskkill keluar dengan status {status}");
         }
@@ -626,6 +1525,7 @@ fn finish_rust_error(inner: &Arc<Mutex<BackendInner>>, app: &AppHandle, message:
         s.busy = false;
         s.running_instance_id = None;
         s.running_edition = None;
+        s.running_native_child = false;
         s.progress = None;
         s.last_error = Some(message.to_string());
         s.phase = "Gagal memulai Rust Edition".to_string();
@@ -634,9 +1534,9 @@ fn finish_rust_error(inner: &Arc<Mutex<BackendInner>>, app: &AppHandle, message:
     emit_inner_snapshot(inner, app);
 }
 
-/// Builds native direct-launch CLI arguments for known Rust Minecraft clients
-/// (e.g. PommeMC `pomme-client` or direct `horizon-client` binaries) so clicking PLAY
-/// enters Minecraft directly without opening any third-party launcher UI.
+/// Builds native direct-launch CLI arguments for known Rust Minecraft clients:
+/// - `horizon-client` (`horizon-rust/horizon`, official Launch API 0.1.2)
+/// - `pomme-client` (`PommeMC/Client`)
 fn build_client_default_args(
     exe_path: &Path,
     instance: &InstanceProfile,
@@ -645,6 +1545,7 @@ fn build_client_default_args(
     access_token: Option<&str>,
     server: Option<&str>,
     instance_dir: &Path,
+    prepared_resources_dir: Option<&Path>,
 ) -> Vec<String> {
     let exe_lower = exe_path
         .file_name()
@@ -655,7 +1556,26 @@ fn build_client_default_args(
     let is_horizon_game = exe_lower.contains("horizon") && !exe_lower.contains("launcher");
 
     let mut args = Vec::new();
-    if is_pomme {
+    if is_horizon_game {
+        if let Some(res_dir) = prepared_resources_dir {
+            args.push("--resources".to_string());
+            args.push(res_dir.display().to_string());
+        }
+        args.push("--game-dir".to_string());
+        args.push(instance_dir.display().to_string());
+        args.push("--home".to_string());
+        args.push(instance_dir.display().to_string());
+        args.push("--width".to_string());
+        args.push("1280".to_string());
+        args.push("--height".to_string());
+        args.push("720".to_string());
+        if instance.auto_join_server
+            && let Some(addr) = server.filter(|s| !s.trim().is_empty())
+        {
+            args.push("--quickPlayMultiplayer".to_string());
+            args.push(addr.to_string());
+        }
+    } else if is_pomme {
         args.push("--no-update".to_string());
         let mc_ver = instance.minecraft_version.trim();
         if !mc_ver.is_empty() {
@@ -682,11 +1602,6 @@ fn build_client_default_args(
             args.push("--quick-access-multiplayer".to_string());
             args.push(addr.to_string());
         }
-    } else if is_horizon_game {
-        args.push("--home".to_string());
-        args.push(instance_dir.display().to_string());
-        args.push("--game-dir".to_string());
-        args.push(instance_dir.display().to_string());
     }
     args
 }
@@ -726,7 +1641,7 @@ mod tests {
         let args = parse_launch_args(
             "--username {username} --server {server} --dir \"{game_dir}\"",
             "Steve",
-            "play.pumpkincraft.net:25565",
+            "mc.pumpkinproject.my.id",
             "D:\\Games\\Pumpkin Craft",
         );
         assert_eq!(
@@ -735,7 +1650,7 @@ mod tests {
                 "--username",
                 "Steve",
                 "--server",
-                "play.pumpkincraft.net:25565",
+                "mc.pumpkinproject.my.id",
                 "--dir",
                 "D:\\Games\\Pumpkin Craft"
             ]
@@ -745,13 +1660,23 @@ mod tests {
     #[test]
     fn normalizes_github_repo_slugs() {
         assert_eq!(
-            normalize_repo_slug("https://github.com/PommeMC/Client/").unwrap(),
-            "PommeMC/Client"
+            normalize_repo_slug("https://github.com/horizon-rust/horizon/").unwrap(),
+            "horizon-rust/horizon"
         );
         assert_eq!(
-            normalize_repo_slug("PommeMC/Client").unwrap(),
-            "PommeMC/Client"
+            normalize_repo_slug("horizon-rust/horizon").unwrap(),
+            "horizon-rust/horizon"
         );
         assert!(normalize_repo_slug("invalid-slug").is_err());
+    }
+
+    #[test]
+    fn filters_horizon_non_game_tags() {
+        assert!(is_non_game_horizon_tag("launcher@0.2.149"));
+        assert!(is_non_game_horizon_tag("sdk-a397cae"));
+        assert!(is_non_game_horizon_tag("mod-index-nightly-2026-12-27"));
+        assert!(!is_non_game_horizon_tag("nightly"));
+        assert!(!is_non_game_horizon_tag("nightly-2026-12-28"));
+        assert!(!is_non_game_horizon_tag("v2026.12.28"));
     }
 }

@@ -249,8 +249,7 @@ export default function App() {
   };
 
   const switchEdition = (nextEdition: "java" | "rust") => {
-    if (nextEdition === "rust") return;
-    const ed: Edition = "Java";
+    const ed: Edition = nextEdition === "rust" ? "Rust" : "Java";
     setSidebar(nextEdition);
     setLastEdition(ed);
     setModsInstanceId(null);
@@ -409,7 +408,7 @@ export default function App() {
       ? "UPDATES & LOGS — PUMPKIN LAUNCHER"
       : "LAUNCHER SETTINGS";
   const showPumpkinMapTab =
-    sidebar === "java" && isPumpkinCraftServerAddress(activeInstance.server_address);
+    isEditionView && isPumpkinCraftServerAddress(activeInstance.server_address);
   const effectiveEditionTab: EditionTab =
     editionTab === "map" && !showPumpkinMapTab ? "play" : editionTab;
   const activeAccount = getActiveAccount(config);
@@ -500,15 +499,15 @@ export default function App() {
           />
           <SidebarNavButton
             icon="/assets/pumpkin_coin.png"
-            eyebrow="MAINTENANCE"
+            eyebrow="MINECRAFT:"
             title="Rust Edition"
-            badge="SOON"
-            disabled
+            badge="BETA"
+            badgeTone="orange"
             collapsed={sidebarCollapsed}
-            tooltip="Rust Edition sedang dalam tahap maintenance / segera hadir"
-            active={false}
+            tooltip="Minecraft Rust Edition (Horizon Native Client)"
+            active={sidebar === "rust"}
             accent="orange"
-            onClick={() => {}}
+            onClick={() => switchEdition("rust")}
           />
           <div className={sidebarCollapsed ? "my-2 mx-3 border-t border-[#24242b]" : "my-2 mx-4 border-t border-[#24242b]"} />
           <SidebarNavButton

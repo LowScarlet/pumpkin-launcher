@@ -149,6 +149,22 @@ fn set_discord_screen(state: State<'_, BackendState>, screen: String) -> Result<
 }
 
 #[tauri::command]
+fn apply_default_game_options_to_instance(
+    state: State<'_, BackendState>,
+    instance_id: String,
+) -> Result<(), String> {
+    let defaults = state
+        .config
+        .lock()
+        .map_err(|e| e.to_string())?
+        .default_game_options
+        .clone();
+    let dir = LauncherConfig::instance_dir(&instance_id);
+    crate::config::apply_default_game_options(&dir, &defaults)
+        .map_err(|e| format!("Gagal menerapkan options.txt: {e}"))
+}
+
+#[tauri::command]
 fn reset_config(app: AppHandle, state: State<'_, BackendState>) -> Result<LauncherConfig, String> {
     let fresh = LauncherConfig::default();
     fresh.save().map_err(|e| e.to_string())?;
@@ -590,10 +606,6 @@ async fn launch_game(
             .map(|i| i.edition)
             .unwrap_or(Edition::Java);
 
-        if chosen_edition == Edition::Rust {
-            return Err("Rust Edition sedang dalam maintenance / segera hadir.".to_string());
-        }
-
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -602,11 +614,14 @@ async fn launch_game(
         if let Some(inst) = guard.instances.iter_mut().find(|i| i.id == chosen_id) {
             inst.last_played_ms = Some(now_ms);
         }
-        guard.selected_instance_id = chosen_id.clone();
+        match chosen_edition {
+            Edition::Java => guard.selected_instance_id = chosen_id.clone(),
+            Edition::Rust => guard.selected_rust_instance_id = chosen_id.clone(),
+        }
         let chosen = guard
             .find_instance(&chosen_id)
             .cloned()
-            .unwrap_or_else(|| guard.active_instance().clone());
+            .unwrap_or_else(|| guard.active_instance_for(chosen_edition).clone());
         let _ = guard.save();
         let _ = app.emit(EVENT_CONFIG, guard.clone());
         (guard.clone(), chosen)
@@ -617,7 +632,11 @@ async fn launch_game(
     let rpc = Arc::clone(&state.discord_rpc);
     let bus = state.event_bus.clone();
     tauri::async_runtime::spawn(async move {
-        run_launch(app, cfg_state, inner, rpc, bus, cfg, instance).await;
+        if instance.edition == Edition::Rust {
+            rust_edition::run_rust_launch(app, cfg_state, inner, rpc, bus, cfg, instance).await;
+        } else {
+            run_launch(app, cfg_state, inner, rpc, bus, cfg, instance).await;
+        }
     });
     Ok(())
 }
@@ -1584,6 +1603,7 @@ pub fn run() {
             get_config,
             save_config,
             set_ui_scale,
+            apply_default_game_options_to_instance,
             reset_config,
             set_discord_screen,
             add_offline_account,

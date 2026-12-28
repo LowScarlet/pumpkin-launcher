@@ -868,7 +868,7 @@ export function AccountsView({
               </div>
 
               {addKind === "Offline" ? (
-                <form onSubmit={handleCreateOffline} className="space-y-3.5">
+                <form onSubmit={handleCreateOffline} className="space-y-4">
                   <div className="space-y-1.5">
                     <label className="text-stone-300 block">Username Minecraft:</label>
                     <input
@@ -881,35 +881,8 @@ export function AccountsView({
                       placeholder="Contoh: LowScarlet (3-16 karakter)"
                       className="w-full bg-stone-950 border-2 border-stone-700 px-3 py-2 text-white outline-none focus:border-[#46a832]"
                     />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label className="text-stone-300 block">Model Fallback:</label>
-                    <select
-                      value={newSkinVariant}
-                      onChange={(e) => setNewSkinVariant(e.target.value as SkinVariant)}
-                      className="w-full bg-stone-950 border-2 border-stone-700 px-2.5 py-2 text-white outline-none"
-                    >
-                      <option value="classic">Classic (Steve)</option>
-                      <option value="slim">Slim (Alex)</option>
-                    </select>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label className="text-stone-300 block">Warna Aura Kartu:</label>
-                    <div className="flex items-center gap-2">
-                      {ACCENT_SWATCHES.map((sw) => (
-                        <button
-                          key={sw.hex}
-                          type="button"
-                          onClick={() => setNewAccent(sw.hex)}
-                          className={`w-7 h-7 border-2 ${
-                            newAccent === sw.hex ? "border-white scale-110" : "border-black"
-                          }`}
-                          style={{ backgroundColor: sw.hex }}
-                          title={sw.label}
-                        />
-                      ))}
+                    <div className="text-[10px] text-stone-500">
+                      3–16 karakter • huruf, angka, atau underscore (_).
                     </div>
                   </div>
 

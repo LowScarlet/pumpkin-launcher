@@ -15,12 +15,13 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import {
-  DEFAULT_MC_VERSION,
-  DEFAULT_POMME_REPO,
+  DEFAULT_HORIZON_REPO,
+  DEFAULT_HORIZON_TAG,
+  DEFAULT_RUST_MC_VERSION,
   DEFAULT_SERVER_LOCAL,
   DEFAULT_SERVER_PROD,
   HORIZON_DOWNLOAD_URL,
-  POMME_GITHUB_URL,
+  HORIZON_GITHUB_URL,
   api,
   getInstancesFor,
 } from "../lib/api";
@@ -53,21 +54,21 @@ const SOURCE_PRESETS: {
 }[] = [
   {
     source: "GitHubRelease",
-    label: "Direct 1-Click Client (PommeMC / GitHub Release)",
-    desc: "Otomatis unduh binary client game Rust (.zip) & langsung masuk Minecraft saat klik PLAY tanpa launcher lain",
-    repo: DEFAULT_POMME_REPO,
+    label: "Horizon Standalone (horizon-rust/horizon • 1-Klik)",
+    desc: "Otomatis unduh game client Horizon (Windows .zip / Linux .tar.gz) & siapkan resource MC tanpa Horizon Launcher",
+    repo: DEFAULT_HORIZON_REPO,
   },
   {
     source: "LocalBinary",
-    label: "Custom Native .exe (Horizon Client / Lokal)",
-    desc: "Jalankan langsung binary game Rust lokal (.exe) hasil compile/ekstrak tanpa launcher pihak ketiga",
+    label: "Custom Native Binary (Lokal)",
+    desc: "Jalankan langsung binary game Rust lokal (horizon-client / custom) hasil compile atau ekstrak sendiri",
     repo: "",
   },
   {
     source: "Horizon",
-    label: "Horizon Official Website (Manual)",
-    desc: "Buka playhorizon.dev untuk mengunduh Horizon secara manual ke instances/<id>/bin/",
-    repo: "",
+    label: "Horizon Nightly (Auto-Download)",
+    desc: "Unduh otomatis rilis nightly terbaru dari github.com/horizon-rust/horizon ke instances/<id>/bin/",
+    repo: DEFAULT_HORIZON_REPO,
   },
 ];
 
@@ -95,13 +96,13 @@ export function RustInstancesView({
   const [newForm, setNewForm] = useState<CreateInstanceRequest>({
     name: "",
     edition: "Rust",
-    minecraft_version: DEFAULT_MC_VERSION,
+    minecraft_version: DEFAULT_RUST_MC_VERSION,
     server_address: DEFAULT_SERVER_PROD,
     auto_join_server: true,
     auto_register_server: true,
     rust_source: "GitHubRelease",
-    rust_github_repo: DEFAULT_POMME_REPO,
-    rust_release_tag: "",
+    rust_github_repo: DEFAULT_HORIZON_REPO,
+    rust_release_tag: DEFAULT_HORIZON_TAG,
     rust_executable_path: "",
     rust_launch_args: "",
   });
@@ -203,22 +204,14 @@ export function RustInstancesView({
     }
   };
 
-  const applyPresetToNew = (preset: "horizon" | "pomme" | "local") => {
+  const applyPresetToNew = (preset: "horizon" | "local") => {
     if (preset === "horizon") {
       setNewForm((prev) => ({
         ...prev,
-        rust_source: "Horizon",
-        rust_github_repo: "",
-        rust_release_tag: "",
-        minecraft_version: DEFAULT_MC_VERSION,
-      }));
-    } else if (preset === "pomme") {
-      setNewForm((prev) => ({
-        ...prev,
         rust_source: "GitHubRelease",
-        rust_github_repo: DEFAULT_POMME_REPO,
-        rust_release_tag: "",
-        minecraft_version: DEFAULT_MC_VERSION,
+        rust_github_repo: DEFAULT_HORIZON_REPO,
+        rust_release_tag: DEFAULT_HORIZON_TAG,
+        minecraft_version: DEFAULT_RUST_MC_VERSION,
       }));
     } else {
       setNewForm((prev) => ({
@@ -240,10 +233,9 @@ export function RustInstancesView({
             <span>RUST EDITION INSTANCES ({rustInstances.length})</span>
           </div>
           <p className="text-xs text-stone-400 mt-0.5">
-            Sekali klik <b>PLAY</b> langsung unduh binary client Rust (
-            <span className="text-emerald-300">PommeMC/Client</span>, Vulkan, MC 1.20–26.3) dan
-            langsung masuk Minecraft tanpa launcher pihak ketiga. Mendukung juga repo GitHub lain
-            atau binary <code>.exe</code> lokal (mis. <code>horizon-client.exe</code>).
+            Sekali klik <b>PLAY</b> langsung unduh game client{" "}
+            <span className="text-emerald-300">Horizon (horizon-rust/horizon)</span>, menyiapkan
+            resource MC 26.4.1 otomatis, dan langsung masuk Minecraft tanpa Horizon Launcher.
           </p>
         </div>
 
@@ -294,15 +286,15 @@ export function RustInstancesView({
             <span className="text-stone-400">Preset Cepat:</span>
             <button
               type="button"
-              onClick={() => applyPresetToNew("pomme")}
+              onClick={() => applyPresetToNew("horizon")}
               className={`px-3 py-1.5 border ${
                 newForm.rust_source === "GitHubRelease" &&
-                newForm.rust_github_repo === DEFAULT_POMME_REPO
+                newForm.rust_github_repo === DEFAULT_HORIZON_REPO
                   ? "bg-emerald-600/25 border-emerald-500 text-emerald-200"
                   : "bg-[#151518] border-[#3a3a42] text-stone-300 hover:bg-[#222229]"
               }`}
             >
-              PommeMC (1-Klik Langsung Game)
+              Horizon Standalone (1-Klik Langsung Game)
             </button>
             <button
               type="button"
@@ -313,18 +305,7 @@ export function RustInstancesView({
                   : "bg-[#151518] border-[#3a3a42] text-stone-300 hover:bg-[#222229]"
               }`}
             >
-              Custom Local .exe
-            </button>
-            <button
-              type="button"
-              onClick={() => applyPresetToNew("horizon")}
-              className={`px-3 py-1.5 border ${
-                newForm.rust_source === "Horizon"
-                  ? "bg-orange-600/25 border-orange-500 text-orange-200"
-                  : "bg-[#151518] border-[#3a3a42] text-stone-300 hover:bg-[#222229]"
-              }`}
-            >
-              Horizon (Manual)
+              Custom Local Binary
             </button>
           </div>
 
@@ -335,13 +316,13 @@ export function RustInstancesView({
               required
               value={newForm.name}
               onChange={(e) => setNewForm({ ...newForm, name: e.target.value })}
-              placeholder="Contoh: Horizon Survival, Pomme 26.3, Dev Rust..."
+              placeholder="Contoh: Horizon Survival, PumpkinCraft Rust..."
               className="bg-[#151518] border border-[#3a3a42] px-3 py-1.5 text-white w-80 outline-none focus:border-orange-500"
             />
 
             <label className="text-stone-300">Sumber Client:</label>
             <select
-              value={newForm.rust_source ?? "Horizon"}
+              value={newForm.rust_source ?? "GitHubRelease"}
               onChange={(e) =>
                 setNewForm({ ...newForm, rust_source: e.target.value as RustClientSource })
               }
@@ -361,7 +342,7 @@ export function RustInstancesView({
                   type="text"
                   value={newForm.rust_github_repo ?? ""}
                   onChange={(e) => setNewForm({ ...newForm, rust_github_repo: e.target.value })}
-                  placeholder="owner/repo (mis. PommeMC/Client)"
+                  placeholder="owner/repo (mis. horizon-rust/horizon)"
                   className="bg-[#151518] border border-[#3a3a42] px-3 py-1.5 text-white w-80 outline-none focus:border-orange-500"
                 />
               </>
@@ -625,11 +606,11 @@ export function RustInstancesView({
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => onOpenExternal(POMME_GITHUB_URL)}
+                        onClick={() => onOpenExternal(HORIZON_GITHUB_URL)}
                         className="text-[11px] text-stone-400 hover:text-emerald-300 inline-flex items-center gap-1"
                       >
                         <ExternalLink className="w-3 h-3" />
-                        <span>Repo PommeMC</span>
+                        <span>Repo Horizon</span>
                       </button>
                       <button
                         type="button"
@@ -659,7 +640,8 @@ export function RustInstancesView({
                           const src = e.target.value as RustClientSource;
                           const patch: Partial<InstanceProfile> = { rust_source: src };
                           if (src === "GitHubRelease" && !inst.rust_github_repo) {
-                            patch.rust_github_repo = DEFAULT_POMME_REPO;
+                            patch.rust_github_repo = DEFAULT_HORIZON_REPO;
+                            patch.rust_release_tag = DEFAULT_HORIZON_TAG;
                           }
                           onUpdateInstance(inst.id, patch);
                         }}
@@ -676,14 +658,14 @@ export function RustInstancesView({
                         onClick={() =>
                           onUpdateInstance(inst.id, {
                             rust_source: "GitHubRelease",
-                            rust_github_repo: DEFAULT_POMME_REPO,
-                            rust_release_tag: "",
+                            rust_github_repo: DEFAULT_HORIZON_REPO,
+                            rust_release_tag: DEFAULT_HORIZON_TAG,
                           })
                         }
                         className="px-2.5 py-1.5 bg-[#26262c] hover:bg-[#32323a] border border-emerald-600/50 text-emerald-300"
-                        title="Pakai preset PommeMC/Client dengan auto-download GitHub Releases"
+                        title="Pakai preset Horizon Standalone (horizon-rust/horizon) dengan auto-download GitHub Releases"
                       >
-                        Preset PommeMC
+                        Preset Horizon
                       </button>
                     </div>
 

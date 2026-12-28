@@ -74,6 +74,16 @@ export interface CreateInstanceRequest {
   rust_launch_args?: string;
 }
 
+export interface GameOptionsDefaults {
+  fov: number;
+  gui_scale: number;
+  render_distance: number;
+  max_fps: number;
+  gamma: number;
+  auto_jump: boolean;
+  skip_tutorial: boolean;
+}
+
 export interface LauncherConfig {
   auth_mode: AuthMode;
   offline_username: string;
@@ -87,6 +97,7 @@ export interface LauncherConfig {
   close_on_launch: boolean;
   sound_effects: boolean;
   ui_scale: number;
+  default_game_options: GameOptionsDefaults;
   discord_rpc: boolean;
   discord_app_id: string;
   selected_instance_id: string;

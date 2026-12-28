@@ -1,7 +1,23 @@
-import { FolderOpen, Minus, Monitor, Plus, RotateCcw } from "lucide-react";
+import { Check, FolderOpen, Minus, Monitor, Plus, RotateCcw, Sliders } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../lib/api";
-import type { AppPaths, DiscordRpcStatus, InstanceProfile, LauncherConfig } from "../types";
+import type {
+  AppPaths,
+  DiscordRpcStatus,
+  GameOptionsDefaults,
+  InstanceProfile,
+  LauncherConfig,
+} from "../types";
+
+const FALLBACK_GAME_OPTIONS: GameOptionsDefaults = {
+  fov: 110,
+  gui_scale: 3,
+  render_distance: 12,
+  max_fps: 120,
+  gamma: 100,
+  auto_jump: false,
+  skip_tutorial: true,
+};
 
 interface SettingsViewProps {
   config: LauncherConfig;
@@ -23,8 +39,32 @@ export function SettingsView({
   onResetConfig,
 }: SettingsViewProps) {
   const [paths, setPaths] = useState<AppPaths | null>(null);
+  const [applyStatus, setApplyStatus] = useState<string | null>(null);
   const currentScale = Math.min(1.5, Math.max(0.75, config.ui_scale || 1.0));
   const scalePercent = Math.round(currentScale * 100);
+  const gameOpts: GameOptionsDefaults = {
+    ...FALLBACK_GAME_OPTIONS,
+    ...(config.default_game_options ?? {}),
+  };
+
+  const updateGameOpts = (patch: Partial<GameOptionsDefaults>) => {
+    onUpdateConfig({
+      default_game_options: {
+        ...gameOpts,
+        ...patch,
+      },
+    });
+  };
+
+  const handleApplyToActive = async () => {
+    try {
+      await api.applyDefaultGameOptions(activeInstance.id);
+      setApplyStatus(`Diterapkan ke ${activeInstance.name}`);
+      setTimeout(() => setApplyStatus(null), 2600);
+    } catch (err) {
+      setApplyStatus(`Gagal: ${String(err)}`);
+    }
+  };
 
   useEffect(() => {
     api
@@ -114,6 +154,168 @@ export function SettingsView({
               </button>
             );
           })}
+        </div>
+      </div>
+
+      {/* Default In-Game Options (Java & Rust Edition) */}
+      <div className="mc-card p-5 space-y-3.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-orange-400 tracking-wider">
+            <Sliders className="w-4 h-4" />
+            <span>SETTINGAN DEFAULT IN-GAME (JAVA &amp; RUST)</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleApplyToActive}
+              className="px-2.5 py-1 bg-[#2b4d22] hover:bg-[#3a8626] border border-[#6ace4a]/70 text-white text-[11px] inline-flex items-center gap-1.5 transition-colors"
+            >
+              {applyStatus ? <Check className="w-3 h-3" /> : null}
+              <span>{applyStatus ?? `Terapkan ke ${activeInstance.name}`}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onUpdateConfig({ default_game_options: { ...FALLBACK_GAME_OPTIONS } })}
+              className="px-2.5 py-1 bg-[#26262c] hover:bg-[#32323a] border border-[#3e3e48] text-stone-200 text-[11px] transition-colors"
+            >
+              Reset Default
+            </button>
+          </div>
+        </div>
+
+        <p className="text-stone-400 text-[11px] leading-relaxed">
+          Otomatis dipakai saat membuat <code className="text-stone-200">options.txt</code> di
+          instance baru (baik Java Edition maupun Rust Edition / Horizon), tanpa menimpa pengaturan
+          pemain yang sudah ada. Klik <span className="text-emerald-300">Terapkan</span> jika ingin
+          langsung mengubahnya pada instance aktif.
+        </p>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+          {/* FOV */}
+          <div className="bg-[#141418] border border-[#2c2c36] p-3 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-stone-300">FOV (Field of View)</span>
+              <span className="text-orange-300 font-mono">
+                {gameOpts.fov}
+                {gameOpts.fov === 110 ? " (Quake Pro)" : gameOpts.fov === 70 ? " (Normal)" : ""}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={30}
+              max={110}
+              step={1}
+              value={gameOpts.fov}
+              onChange={(e) => updateGameOpts({ fov: Number(e.target.value) })}
+              className="w-full accent-orange-500 cursor-pointer"
+            />
+          </div>
+
+          {/* GUI Scale */}
+          <div className="bg-[#141418] border border-[#2c2c36] p-3 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-stone-300">GUI Scale</span>
+              <span className="text-orange-300 font-mono">
+                {gameOpts.gui_scale === 0 ? "Auto" : `${gameOpts.gui_scale}`}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {[0, 1, 2, 3, 4].map((scale) => {
+                const active = gameOpts.gui_scale === scale;
+                return (
+                  <button
+                    key={scale}
+                    type="button"
+                    data-sfx="tab"
+                    onClick={() => updateGameOpts({ gui_scale: scale })}
+                    className={`flex-1 py-1 text-[11px] border transition-colors ${
+                      active
+                        ? "bg-[#3a8626] border-[#6ace4a] text-white"
+                        : "bg-[#1a1a20] hover:bg-[#25252d] border-[#353540] text-stone-300"
+                    }`}
+                  >
+                    {scale === 0 ? "Auto" : scale}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Render Distance */}
+          <div className="bg-[#141418] border border-[#2c2c36] p-3 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-stone-300">Render Distance</span>
+              <span className="text-orange-300 font-mono">{gameOpts.render_distance} Chunks</span>
+            </div>
+            <input
+              type="range"
+              min={2}
+              max={32}
+              step={1}
+              value={gameOpts.render_distance}
+              onChange={(e) => updateGameOpts({ render_distance: Number(e.target.value) })}
+              className="w-full accent-orange-500 cursor-pointer"
+            />
+          </div>
+
+          {/* Max FPS */}
+          <div className="bg-[#141418] border border-[#2c2c36] p-3 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-stone-300">Max Framerate</span>
+              <span className="text-orange-300 font-mono">
+                {gameOpts.max_fps >= 260 ? "Unlimited" : `${gameOpts.max_fps} FPS`}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={30}
+              max={260}
+              step={10}
+              value={gameOpts.max_fps}
+              onChange={(e) => updateGameOpts({ max_fps: Number(e.target.value) })}
+              className="w-full accent-orange-500 cursor-pointer"
+            />
+          </div>
+
+          {/* Brightness / Gamma */}
+          <div className="bg-[#141418] border border-[#2c2c36] p-3 space-y-2 sm:col-span-2">
+            <div className="flex items-center justify-between">
+              <span className="text-stone-300">Brightness (Gamma)</span>
+              <span className="text-orange-300 font-mono">
+                {gameOpts.gamma}%{gameOpts.gamma === 100 ? " (Bright)" : gameOpts.gamma === 0 ? " (Moody)" : ""}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={5}
+              value={gameOpts.gamma}
+              onChange={(e) => updateGameOpts({ gamma: Number(e.target.value) })}
+              className="w-full accent-orange-500 cursor-pointer"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-5 pt-0.5">
+          <label className="inline-flex items-center gap-2 cursor-pointer text-stone-200">
+            <input
+              type="checkbox"
+              checked={gameOpts.auto_jump}
+              onChange={(e) => updateGameOpts({ auto_jump: e.target.checked })}
+              className="accent-orange-500"
+            />
+            <span>Auto-Jump</span>
+          </label>
+          <label className="inline-flex items-center gap-2 cursor-pointer text-stone-200">
+            <input
+              type="checkbox"
+              checked={gameOpts.skip_tutorial}
+              onChange={(e) => updateGameOpts({ skip_tutorial: e.target.checked })}
+              className="accent-[#3a8626]"
+            />
+            <span>Lewati Tutorial Awal Minecraft</span>
+          </label>
         </div>
       </div>
 

@@ -33,14 +33,20 @@ export const DEFAULT_WEB_URL = (
 ).replace(/\/+$/, "");
 export const DEFAULT_SERVER_LOCAL = "localhost:25565";
 export const DEFAULT_MC_VERSION = "26.3";
+export const DEFAULT_RUST_MC_VERSION = "26.4.1";
+export const DEFAULT_HORIZON_REPO = "horizon-rust/horizon";
+export const DEFAULT_HORIZON_TAG = "nightly";
 export const DEFAULT_POMME_REPO = "PommeMC/Client";
-export const HORIZON_DOWNLOAD_URL = "https://playhorizon.dev/download";
+export const HORIZON_DOWNLOAD_URL = "https://github.com/horizon-rust/horizon/releases";
+export const HORIZON_GITHUB_URL = "https://github.com/horizon-rust/horizon";
 export const POMME_GITHUB_URL = "https://github.com/PommeMC/Client";
 
 export const api = {
   getConfig: () => invoke<LauncherConfig>("get_config"),
   saveConfig: (config: LauncherConfig) => invoke<LauncherConfig>("save_config", { config }),
   setUiScale: (scale: number) => invoke<LauncherConfig>("set_ui_scale", { scale }),
+  applyDefaultGameOptions: (instanceId: string) =>
+    invoke<void>("apply_default_game_options_to_instance", { instanceId }),
   resetConfig: () => invoke<LauncherConfig>("reset_config"),
   setDiscordScreen: (screen: string) => invoke<void>("set_discord_screen", { screen }),
   addOfflineAccount: (params: {
