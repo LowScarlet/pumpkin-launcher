@@ -727,6 +727,134 @@ pub fn apply_default_game_options(
     Ok(())
 }
 
+/// Returns true when a server address points to an official PumpkinCraft server
+/// (`mc.pumpkinproject.my.id`, `*.pumpkinproject.my.id`, `play.pumpkincraft.net`, `*.pumpkincraft.net`,
+/// or the compile-time `DEFAULT_SERVER_PROD`).
+pub fn is_pumpkincraft_server_address(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host = if trimmed.starts_with('[') {
+        trimmed
+            .find(']')
+            .map(|end| &trimmed[1..end])
+            .unwrap_or(trimmed.as_str())
+    } else {
+        trimmed
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(trimmed.as_str())
+    };
+    let prod_host = DEFAULT_SERVER_PROD
+        .trim()
+        .to_ascii_lowercase();
+    let prod_host = prod_host
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(prod_host.as_str());
+
+    host == "mc.pumpkinproject.my.id"
+        || host == "pumpkinproject.my.id"
+        || host.ends_with(".pumpkinproject.my.id")
+        || host == "play.pumpkincraft.net"
+        || host == "pumpkincraft.net"
+        || host.ends_with(".pumpkincraft.net")
+        || (!prod_host.is_empty() && host == prod_host)
+}
+
+const PUMPKINCRAFT_RADIAL_SLOTS: &str = "key.quickActions,key.inventory,key.chat,key.advancements,key.otherPlayers,key.togglePerspective,key.screenshot,key.swapOffhand";
+const PUMPKINCRAFT_RADIAL_MARKER: &str = ".pumpkincraft_radial_seeded";
+
+/// Safely seeds a PumpkinCraft Radial Menu page at index 0 of Horizon's `horizon-controller.txt`
+/// (once per instance via `.pumpkincraft_radial_seeded`), preserving any existing controller
+/// sensitivity, deadzone, rumble, and button bindings.
+pub fn ensure_pumpkincraft_horizon_radial(game_dir: &Path) -> std::io::Result<bool> {
+    let marker = game_dir.join(PUMPKINCRAFT_RADIAL_MARKER);
+    if marker.exists() {
+        return Ok(false);
+    }
+
+    std::fs::create_dir_all(game_dir)?;
+    let path = game_dir.join("horizon-controller.txt");
+
+    if !path.is_file() {
+        let content = format!(
+            "radialLayout:1\n\
+             radial_0_label:PumpkinCraft\n\
+             radial_0_slots:{PUMPKINCRAFT_RADIAL_SLOTS}\n\
+             radial_1_preset:general\n\
+             radial_2_preset:camera\n"
+        );
+        let tmp = game_dir.join("horizon-controller.txt.tmp");
+        std::fs::write(&tmp, content)?;
+        std::fs::rename(tmp, &path)?;
+        let _ = std::fs::write(&marker, "v1\n");
+        return Ok(true);
+    }
+
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let already_has_pumpkincraft = existing.lines().any(|line| {
+        if let Some((k, v)) = line.split_once(':') {
+            k.starts_with("radial_")
+                && k.ends_with("_label")
+                && v.trim().eq_ignore_ascii_case("PumpkinCraft")
+        } else {
+            false
+        }
+    });
+    if already_has_pumpkincraft {
+        let _ = std::fs::write(&marker, "v1\n");
+        return Ok(false);
+    }
+
+    let mut non_radial_lines: Vec<String> = Vec::new();
+    let mut shifted_radial_lines: Vec<String> = Vec::new();
+    let mut has_radial_layout = false;
+    let mut has_numbered_pages = false;
+
+    for raw_line in existing.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some((key, val)) = line.split_once(':') {
+            if key == "radialLayout" {
+                has_radial_layout = true;
+                non_radial_lines.push(line.to_string());
+                continue;
+            }
+            if let Some(rest) = key.strip_prefix("radial_")
+                && let Some((idx_str, field)) = rest.split_once('_')
+                && let Ok(idx) = idx_str.parse::<usize>()
+            {
+                has_numbered_pages = true;
+                shifted_radial_lines.push(format!("radial_{}_{field}:{val}", idx + 1));
+                continue;
+            }
+        }
+        non_radial_lines.push(line.to_string());
+    }
+
+    let mut out_lines = non_radial_lines;
+    if !has_radial_layout {
+        out_lines.push("radialLayout:1".to_string());
+    }
+    out_lines.push("radial_0_label:PumpkinCraft".to_string());
+    out_lines.push(format!("radial_0_slots:{PUMPKINCRAFT_RADIAL_SLOTS}"));
+    if has_numbered_pages {
+        out_lines.extend(shifted_radial_lines);
+    } else {
+        out_lines.push("radial_1_preset:general".to_string());
+        out_lines.push("radial_2_preset:camera".to_string());
+    }
+
+    let mut content = out_lines.join("\n");
+    content.push('\n');
+    let tmp = game_dir.join("horizon-controller.txt.tmp");
+    std::fs::write(&tmp, content)?;
+    std::fs::rename(tmp, &path)?;
+    let _ = std::fs::write(&marker, "v1\n");
+    Ok(true)
+}
+
 fn default_ui_scale() -> f64 {
     1.0
 }
@@ -1423,6 +1551,49 @@ mod tests {
         assert!(merged.contains("fov:1.0\n"));
         assert!(merged.contains("guiScale:3\n"));
         assert!(merged.contains("key_jump:key.keyboard.space\n"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seeds_pumpkincraft_horizon_radial_safely_and_idempotently() {
+        assert!(is_pumpkincraft_server_address("mc.pumpkinproject.my.id"));
+        assert!(is_pumpkincraft_server_address("MC.PUMPKINPROJECT.MY.ID:25565"));
+        assert!(is_pumpkincraft_server_address("play.pumpkincraft.net"));
+        assert!(!is_pumpkincraft_server_address("mc.hypixel.net"));
+        assert!(!is_pumpkincraft_server_address(""));
+
+        let dir = std::env::temp_dir().join(format!(
+            "pumpkincraft_radial_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 1. Fresh instance creates 3 pages: PumpkinCraft + general + camera
+        assert!(ensure_pumpkincraft_horizon_radial(&dir).unwrap());
+        let fresh = std::fs::read_to_string(dir.join("horizon-controller.txt")).unwrap();
+        assert!(fresh.contains("radial_0_label:PumpkinCraft\n"));
+        assert!(fresh.contains("radial_0_slots:key.quickActions,"));
+        assert!(fresh.contains("radial_1_preset:general\n"));
+        assert!(fresh.contains("radial_2_preset:camera\n"));
+
+        // 2. Second call is a no-op because marker exists (even if user deletes the page)
+        std::fs::write(dir.join("horizon-controller.txt"), "lookDeadzone:0.18\n").unwrap();
+        assert!(!ensure_pumpkincraft_horizon_radial(&dir).unwrap());
+
+        // 3. Existing controller settings without marker preserve deadzone & shift existing radial pages
+        let _ = std::fs::remove_file(dir.join(PUMPKINCRAFT_RADIAL_MARKER));
+        std::fs::write(
+            dir.join("horizon-controller.txt"),
+            "lookDeadzone:0.18\nradialLayout:1\nradial_0_preset:general\nradial_1_preset:camera\n",
+        )
+        .unwrap();
+        assert!(ensure_pumpkincraft_horizon_radial(&dir).unwrap());
+        let merged = std::fs::read_to_string(dir.join("horizon-controller.txt")).unwrap();
+        assert!(merged.contains("lookDeadzone:0.18\n"));
+        assert!(merged.contains("radial_0_label:PumpkinCraft\n"));
+        assert!(merged.contains("radial_1_preset:general\n"));
+        assert!(merged.contains("radial_2_preset:camera\n"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

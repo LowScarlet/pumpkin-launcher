@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use lighty_launcher::prelude::{EventBus, MicrosoftAuth, UserProfile};
@@ -29,7 +29,7 @@ use crate::config::{
     AuthMode, Edition, InstanceProfile, KEYRING_SERVICE, LauncherConfig, RustClientSource,
     load_ms_refresh_token_for, save_ms_refresh_token_for, validate_offline_username,
 };
-use crate::discord_rpc::{DiscordRpcManager, unix_now_secs};
+use crate::discord_rpc::{DiscordRpcManager, parse_mc_presence_log, unix_now_secs};
 use crate::servers_dat::ensure_server_registered;
 
 const USER_AGENT: &str = "PumpkinLauncher/1.0 (https://pumpkinproject.my.id)";
@@ -1329,6 +1329,17 @@ pub async fn run_rust_launch(
     );
 
     if is_horizon_game {
+        // Seed PumpkinCraft Radial Menu preset (Quick Actions + shortcuts) once for PumpkinCraft instances
+        if crate::config::is_pumpkincraft_server_address(&instance.server_address)
+            && let Ok(true) = crate::config::ensure_pumpkincraft_horizon_radial(&instance_dir)
+            && let Ok(mut s) = inner.lock()
+        {
+            s.push_log(format!(
+                "[Horizon] Preset Radial Menu PumpkinCraft (Quick Actions) diterapkan ke instances/{}/horizon-controller.txt",
+                instance.id
+            ));
+        }
+
         // Keep Horizon's cached offline player name in sync with the active launcher account
         // so Horizon never falls back to a random generated `PlayerXXXX` name.
         if !username.trim().is_empty() {
@@ -1390,6 +1401,12 @@ pub async fn run_rust_launch(
         .stderr(Stdio::piped());
     apply_no_window(&mut cmd);
 
+    // Disable Horizon's built-in Discord Rich Presence so Pumpkin Launcher's own
+    // Rich Presence remains active on the player's Discord profile.
+    if is_horizon_game {
+        cmd.env("HORIZON_NO_DISCORD", "1");
+    }
+
     if session_stdin_json.is_some() {
         cmd.stdin(Stdio::piped());
     }
@@ -1416,6 +1433,22 @@ pub async fn run_rust_launch(
     }
 
     let pid = child.id().unwrap_or(0);
+    let branding_stop = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "windows")]
+    if is_horizon_game && pid > 0 {
+        let mc_ver = instance.minecraft_version.trim();
+        let win_title = if mc_ver.is_empty() {
+            format!("Minecraft — {}", instance.name)
+        } else {
+            format!("Minecraft {mc_ver} — {}", instance.name)
+        };
+        let ico_path = ensure_minecraft_ico_from_assets(mc_ver);
+        let stop_flag = Arc::clone(&branding_stop);
+        std::thread::spawn(move || {
+            patch_horizon_window_branding(pid, &win_title, ico_path.as_deref(), &stop_flag);
+        });
+    }
+
     if let Ok(mut s) = inner.lock() {
         s.busy = false;
         s.progress = None;
@@ -1441,13 +1474,26 @@ pub async fn run_rust_launch(
     if let Some(stdout) = child.stdout.take() {
         let log_inner = Arc::clone(&inner);
         let log_app = app.clone();
+        let rpc_cfg = Arc::clone(&config_state);
+        let rpc_mgr = Arc::clone(&discord_rpc);
+        let mc_ver_for_log = instance.minecraft_version.clone();
         tauri::async_runtime::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                let mut presence_changed = false;
                 if let Ok(mut s) = log_inner.lock() {
+                    if let Some(next_status) = parse_mc_presence_log(&line, &mc_ver_for_log)
+                        && s.in_game_status.as_deref() != Some(next_status.as_str())
+                    {
+                        s.in_game_status = Some(next_status);
+                        presence_changed = true;
+                    }
                     s.push_log(format!("[RUST] {line}"));
                 }
                 emit_inner_snapshot(&log_inner, &log_app);
+                if presence_changed {
+                    sync_discord_presence_parts(&rpc_cfg, &log_inner, &rpc_mgr);
+                }
             }
         });
     }
@@ -1455,18 +1501,32 @@ pub async fn run_rust_launch(
     if let Some(stderr) = child.stderr.take() {
         let log_inner = Arc::clone(&inner);
         let log_app = app.clone();
+        let rpc_cfg = Arc::clone(&config_state);
+        let rpc_mgr = Arc::clone(&discord_rpc);
+        let mc_ver_for_log = instance.minecraft_version.clone();
         tauri::async_runtime::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                let mut presence_changed = false;
                 if let Ok(mut s) = log_inner.lock() {
+                    if let Some(next_status) = parse_mc_presence_log(&line, &mc_ver_for_log)
+                        && s.in_game_status.as_deref() != Some(next_status.as_str())
+                    {
+                        s.in_game_status = Some(next_status);
+                        presence_changed = true;
+                    }
                     s.push_log(format!("[RUST/ERR] {line}"));
                 }
                 emit_inner_snapshot(&log_inner, &log_app);
+                if presence_changed {
+                    sync_discord_presence_parts(&rpc_cfg, &log_inner, &rpc_mgr);
+                }
             }
         });
     }
 
     let status = child.wait().await;
+    branding_stop.store(true, Ordering::Relaxed);
     if let Ok(mut s) = inner.lock() {
         if s.running_pid == Some(pid) || pid == 0 {
             s.running_pid = None;
@@ -1494,6 +1554,266 @@ pub async fn run_rust_launch(
     emit_inner_snapshot(&inner, &app);
     sync_discord_presence_parts(&config_state, &inner, &discord_rpc);
     crate::backend::restore_main_window(&app);
+}
+
+/// Builds a Windows `.ico` file (PNG-encoded Vista+ ICO format) from a list of `(size_px, png_bytes)`.
+fn build_png_ico_bytes(entries: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    let count = entries.len() as u16;
+    let mut out = Vec::new();
+    // ICONDIR (6 bytes)
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // type = 1 (ICO)
+    out.extend_from_slice(&count.to_le_bytes());
+
+    let mut offset: u32 = 6 + (entries.len() as u32) * 16;
+    for (size, bytes) in entries {
+        let dim = if *size >= 256 { 0u8 } else { *size as u8 };
+        out.push(dim); // width
+        out.push(dim); // height
+        out.push(0); // color count
+        out.push(0); // reserved
+        out.extend_from_slice(&1u16.to_le_bytes()); // planes
+        out.extend_from_slice(&32u16.to_le_bytes()); // bit count
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        offset = offset.saturating_add(bytes.len() as u32);
+    }
+    for (_, bytes) in entries {
+        out.extend_from_slice(bytes);
+    }
+    out
+}
+
+/// Extracts Minecraft's official Grass Block icons (`icons/icon_*.png`) from local Horizon or Java
+/// hashed asset caches and saves a multi-resolution `.ico` file for the game window & taskbar.
+fn ensure_minecraft_ico_from_assets(mc_version: &str) -> Option<PathBuf> {
+    let ico_path = LauncherConfig::horizon_cache_dir().join("minecraft-icon.ico");
+    if ico_path.is_file() && ico_path.metadata().map(|m| m.len() > 100).unwrap_or(false) {
+        return Some(ico_path);
+    }
+
+    let mut candidate_assets_dirs: Vec<PathBuf> = Vec::new();
+    if !mc_version.trim().is_empty() {
+        candidate_assets_dirs.push(
+            LauncherConfig::horizon_cache_dir()
+                .join(format!("mc-{}", mc_version.trim()))
+                .join("assets"),
+        );
+    }
+    if let Ok(entries) = std::fs::read_dir(LauncherConfig::horizon_cache_dir()) {
+        for e in entries.flatten() {
+            let p = e.path().join("assets");
+            if p.is_dir() && !candidate_assets_dirs.contains(&p) {
+                candidate_assets_dirs.push(p);
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(LauncherConfig::instances_dir()) {
+        for e in entries.flatten() {
+            let p = e.path().join("assets");
+            if p.is_dir() {
+                candidate_assets_dirs.push(p);
+            }
+        }
+    }
+
+    const ICON_KEYS: &[(u16, &str)] = &[
+        (16, "icons/icon_16x16.png"),
+        (32, "icons/icon_32x32.png"),
+        (48, "icons/icon_48x48.png"),
+        (256, "icons/icon_256x256.png"),
+    ];
+
+    for assets_dir in candidate_assets_dirs {
+        let indexes_dir = assets_dir.join("indexes");
+        let Ok(idx_entries) = std::fs::read_dir(&indexes_dir) else {
+            continue;
+        };
+        for idx_file in idx_entries.flatten() {
+            if idx_file.path().extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read(idx_file.path()) else {
+                continue;
+            };
+            let Ok(doc) = serde_json::from_slice::<MojangAssetIndexDoc>(&raw) else {
+                continue;
+            };
+            let mut pngs: Vec<(u16, Vec<u8>)> = Vec::new();
+            for (size, key) in ICON_KEYS {
+                if let Some(obj) = doc.objects.get(*key)
+                    && obj.hash.len() >= 4
+                {
+                    let obj_path = assets_dir
+                        .join("objects")
+                        .join(&obj.hash[..2])
+                        .join(&obj.hash);
+                    if let Ok(bytes) = std::fs::read(&obj_path)
+                        && bytes.starts_with(&[0x89, b'P', b'N', b'G'])
+                    {
+                        pngs.push((*size, bytes));
+                    }
+                }
+            }
+            if !pngs.is_empty() {
+                let ico_bytes = build_png_ico_bytes(&pngs);
+                if let Some(parent) = ico_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::write(&ico_path, ico_bytes).is_ok() {
+                    return Some(ico_path);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn patch_horizon_window_branding(
+    target_pid: u32,
+    title: &str,
+    ico_path: Option<&Path>,
+    stop_flag: &AtomicBool,
+) {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    type HWND = *mut c_void;
+    type HINSTANCE = *mut c_void;
+    type HANDLE = *mut c_void;
+    type LPARAM = isize;
+    type WPARAM = usize;
+    type LRESULT = isize;
+
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: WPARAM = 0;
+    const ICON_BIG: WPARAM = 1;
+    const IMAGE_ICON: u32 = 1;
+    const LR_LOADFROMFILE: u32 = 0x0000_0010;
+
+    unsafe extern "system" {
+        fn EnumWindows(
+            cb: unsafe extern "system" fn(HWND, LPARAM) -> i32,
+            lparam: LPARAM,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: HWND) -> i32;
+        fn SetWindowTextW(hwnd: HWND, text: *const u16) -> i32;
+        fn SendMessageW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
+        fn LoadImageW(
+            hinst: HINSTANCE,
+            name: *const u16,
+            img_type: u32,
+            cx: i32,
+            cy: i32,
+            fu_load: u32,
+        ) -> HANDLE;
+        fn DestroyIcon(hicon: HANDLE) -> i32;
+    }
+
+    struct SearchCtx {
+        target_pid: u32,
+        found: HWND,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let ctx = unsafe { &mut *(lparam as *mut SearchCtx) };
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid == ctx.target_pid && unsafe { IsWindowVisible(hwnd) } != 0 {
+            ctx.found = hwnd;
+            return 0; // stop enumerating
+        }
+        1
+    }
+
+    let wide_title: Vec<u16> = std::ffi::OsStr::new(title)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let (small_icon, big_icon): (HANDLE, HANDLE) = if let Some(path) = ico_path {
+        let wide_path: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let small = LoadImageW(
+                std::ptr::null_mut(),
+                wide_path.as_ptr(),
+                IMAGE_ICON,
+                16,
+                16,
+                LR_LOADFROMFILE,
+            );
+            let big = LoadImageW(
+                std::ptr::null_mut(),
+                wide_path.as_ptr(),
+                IMAGE_ICON,
+                48,
+                48,
+                LR_LOADFROMFILE,
+            );
+            (small, big)
+        }
+    } else {
+        (std::ptr::null_mut(), std::ptr::null_mut())
+    };
+
+    let mut applied_once = false;
+    let mut stable_ticks = 0u32;
+
+    for _ in 0..160 {
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut ctx = SearchCtx {
+            target_pid,
+            found: std::ptr::null_mut(),
+        };
+        unsafe {
+            EnumWindows(enum_proc, (&mut ctx as *mut SearchCtx) as LPARAM);
+        }
+        if !ctx.found.is_null() {
+            unsafe {
+                SetWindowTextW(ctx.found, wide_title.as_ptr());
+                if !small_icon.is_null() {
+                    SendMessageW(ctx.found, WM_SETICON, ICON_SMALL, small_icon as LPARAM);
+                }
+                if !big_icon.is_null() {
+                    SendMessageW(ctx.found, WM_SETICON, ICON_BIG, big_icon as LPARAM);
+                }
+            }
+            if !applied_once {
+                applied_once = true;
+            } else {
+                stable_ticks += 1;
+                if stable_ticks >= 12 {
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    // Keep HICON handles alive until the Horizon process exits so Windows taskbar never loses them.
+    while !stop_flag.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+
+    unsafe {
+        if !small_icon.is_null() {
+            DestroyIcon(small_icon);
+        }
+        if !big_icon.is_null() {
+            DestroyIcon(big_icon);
+        }
+    }
 }
 
 pub async fn stop_native_process(pid: u32) -> anyhow::Result<()> {
@@ -1678,5 +1998,23 @@ mod tests {
         assert!(!is_non_game_horizon_tag("nightly"));
         assert!(!is_non_game_horizon_tag("nightly-2026-12-28"));
         assert!(!is_non_game_horizon_tag("v2026.12.28"));
+    }
+
+    #[test]
+    fn builds_valid_png_ico_container() {
+        let fake_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let ico = build_png_ico_bytes(&[(16, fake_png.clone()), (256, fake_png.clone())]);
+        // ICONDIR: 0, 1 (ICO), 2 entries
+        assert_eq!(&ico[0..6], &[0, 0, 1, 0, 2, 0]);
+        // Entry 0: 16x16, offset 6 + 32 = 38
+        assert_eq!(ico[6], 16);
+        assert_eq!(ico[7], 16);
+        assert_eq!(u32::from_le_bytes(ico[18..22].try_into().unwrap()), 38);
+        // Entry 1: 256 encoded as 0, offset 38 + 8 = 46
+        assert_eq!(ico[22], 0);
+        assert_eq!(ico[23], 0);
+        assert_eq!(u32::from_le_bytes(ico[34..38].try_into().unwrap()), 46);
+        assert_eq!(&ico[38..46], fake_png.as_slice());
+        assert_eq!(&ico[46..54], fake_png.as_slice());
     }
 }

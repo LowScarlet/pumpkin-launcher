@@ -106,25 +106,13 @@ pub fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Parses standard Minecraft client stdout lines to detect live Multiplayer server joins,
-/// Singleplayer world loads, and returns to Main Menu so Discord Rich Presence updates live!
+/// Parses standard Minecraft (Java & Horizon Rust) client stdout/chat lines to detect live
+/// Multiplayer joins, dimensions (Overworld / Nether / The End / Ruined Catacomb),
+/// Singleplayer worlds, and returns to Main Menu so Discord Rich Presence updates live!
 pub fn parse_mc_presence_log(line: &str, mc_version: &str) -> Option<String> {
-    // 1. Connecting to a multiplayer server:
-    //    `[Render thread/INFO]: Connecting to play.pumpkincraft.net, 25565`
-    if let Some(pos) = line.find("Connecting to ") {
-        let rest = &line[pos + "Connecting to ".len()..];
-        let host = rest
-            .split([',', ' '])
-            .next()
-            .unwrap_or("")
-            .trim()
-            .trim_end_matches('.');
-        if !host.is_empty() {
-            return Some(format!("Multiplayer • {host}"));
-        }
-    }
+    let lower = line.to_lowercase();
 
-    // 2. Integrated Singleplayer world name:
+    // 1. Integrated Singleplayer world name (check before generic `minecraft:overworld`):
     //    `Saving chunks for level 'ServerLevel[New World]'/minecraft:overworld`
     if let Some(pos) = line.find("ServerLevel[") {
         let rest = &line[pos + "ServerLevel[".len()..];
@@ -136,14 +124,61 @@ pub fn parse_mc_presence_log(line: &str, mc_version: &str) -> Option<String> {
         }
     }
 
-    // 3. Starting integrated singleplayer server (before world name appears):
+    // 2. PumpkinCraft custom locations & dimension transitions (chat/log):
+    if lower.contains("ruined catacomb") || line.contains("ʀᴜɪɴᴇᴅ ᴄᴀᴛᴀᴄᴏᴍʙ") {
+        return Some("Berada di Ruined Catacomb".to_string());
+    }
+    if lower.contains("minecraft:the_nether")
+        || lower.contains("(nether)")
+        || line.contains("(ɴᴇᴛʜᴇʀ)")
+        || lower.contains("memasuki nether")
+    {
+        return Some("Berada di Nether".to_string());
+    }
+    if lower.contains("minecraft:the_end")
+        || lower.contains("(the end)")
+        || line.contains("(ᴛʜᴇ ᴇɴᴅ)")
+        || lower.contains("memasuki the end")
+    {
+        return Some("Berada di The End".to_string());
+    }
+    if lower.contains("minecraft:overworld")
+        || lower.contains("(overworld)")
+        || line.contains("(ᴏᴠᴇʀᴡᴏʀʟᴅ)")
+    {
+        return Some("Berada di Overworld".to_string());
+    }
+
+    // 3. Connecting to / joining a multiplayer server:
+    //    `[Render thread/INFO]: Connecting to play.pumpkincraft.net, 25565`
+    //    `[horizon-net/INFO]: Joining basic-4.mineidhost.com:19195 as a 26.3 server`
+    if let Some(pos) = line.find("Connecting to ") {
+        let rest = &line[pos + "Connecting to ".len()..];
+        let host = rest
+            .split([',', ' '])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('.');
+        if !host.is_empty() {
+            return Some("Berada di Overworld".to_string());
+        }
+    }
+    if line.contains("[horizon-net/INFO]: Joining ") {
+        return Some("Berada di Overworld".to_string());
+    }
+
+    // 4. Starting integrated singleplayer server (before world name appears):
     if line.contains("Starting integrated minecraft server") {
         return Some(format!("Singleplayer • MC {mc_version}"));
     }
 
-    // 4. Stopping integrated server (player exited Singleplayer world back to Main Menu):
-    if line.contains("Stopping server") || line.contains("Stopping singleplayer server") {
-        return Some(format!("Di Main Menu • MC {mc_version}"));
+    // 5. Stopping integrated server or disconnecting back to Main Menu:
+    if line.contains("Stopping server")
+        || line.contains("Stopping singleplayer server")
+        || line.contains("Disconnected from server")
+    {
+        return Some("Di Main Menu".to_string());
     }
 
     None
@@ -494,11 +529,19 @@ mod tests {
     fn parses_live_minecraft_console_presence_events() {
         assert_eq!(
             parse_mc_presence_log(
-                "[12:00:00] [Render thread/INFO]: Connecting to play.pumpkincraft.net, 25565",
+                "[12:00:00] [Render thread/INFO]: Connecting to mc.pumpkinproject.my.id, 25565",
                 "26.3"
             )
             .as_deref(),
-            Some("Multiplayer • play.pumpkincraft.net")
+            Some("Berada di Overworld")
+        );
+        assert_eq!(
+            parse_mc_presence_log(
+                "[02:43:35] [Render thread/INFO]: [CHAT]  !  ✔ ᴍᴀsᴜᴋ ᴋᴇ ʀᴜɪɴᴇᴅ ᴄᴀᴛᴀᴄᴏᴍʙ.",
+                "26.4.1"
+            )
+            .as_deref(),
+            Some("Berada di Ruined Catacomb")
         );
         assert_eq!(
             parse_mc_presence_log(
@@ -514,7 +557,7 @@ mod tests {
                 "26.3"
             )
             .as_deref(),
-            Some("Di Main Menu • MC 26.3")
+            Some("Di Main Menu")
         );
     }
 }

@@ -248,33 +248,66 @@ pub fn sync_discord_presence_parts(
         LoaderMode::Vanilla => "Vanilla",
     };
 
+    let web_base = LauncherConfig::effective_web_url();
+    let server_short = active_inst
+        .server_address
+        .trim()
+        .strip_suffix(":25565")
+        .unwrap_or(active_inst.server_address.trim());
+    let is_pumpkin_server =
+        crate::config::is_pumpkincraft_server_address(&active_inst.server_address);
+
+    // Large image: official server icon (PumpkinCraft web branding icon or public mcsrvstat icon)
+    let large_image = if is_pumpkin_server || server_short.is_empty() {
+        format!("{web_base}/api/server/branding/server-icon.png")
+    } else {
+        format!("https://api.mcsrvstat.us/icon/{server_short}")
+    };
+    let large_text = if !server_short.is_empty() {
+        format!("{} • {server_short}", active_inst.name)
+    } else {
+        format!("Pumpkin Launcher • {}", active_inst.name)
+    };
+
+    // Small image: player's Minecraft skin head (PumpkinCraft uses custom `/skin` endpoint with fallback)
+    let player_head_url = if is_pumpkin_server {
+        format!("{web_base}/api/launcher/skin-head/{username}")
+    } else {
+        format!("https://mc-heads.net/avatar/{username}/128")
+    };
+    let player_head_text = format!("{username} • MC {}", active_inst.minecraft_version);
+
     let (details, state, start_timestamp, small_image, small_text) = if st.running_pid.is_some() {
-        let server_short = active_inst
-            .server_address
-            .trim()
-            .strip_suffix(":25565")
-            .unwrap_or(active_inst.server_address.trim());
         let base_state = if let Some(ref live) = st.in_game_status {
             live.clone()
         } else if st.is_online && active_inst.auto_join_server && !server_short.is_empty() {
-            format!("Multiplayer • {server_short}")
+            "Berada di Overworld".to_string()
         } else {
-            format!("Di Main Menu • MC {}", active_inst.minecraft_version)
+            "Di Main Menu".to_string()
+        };
+        let playing_details = if !server_short.is_empty() {
+            server_short.to_string()
+        } else {
+            active_inst.name.clone()
         };
         (
-            format!("Bermain {}", active_inst.name),
-            format!("{base_state} • {username}"),
+            playing_details,
+            base_state,
             st.game_started_at.unwrap_or(st.launcher_started_at),
-            Some("mc_icon".to_string()),
-            Some(format!("MC {} • {loader_label}", active_inst.minecraft_version)),
+            Some(player_head_url),
+            Some(player_head_text),
         )
     } else if st.busy {
         (
-            format!("Menyiapkan {}", active_inst.name),
+            if !server_short.is_empty() {
+                server_short.to_string()
+            } else {
+                active_inst.name.clone()
+            },
             st.phase.clone(),
             st.launcher_started_at,
-            Some("mc_icon".to_string()),
-            Some(format!("MC {} • {loader_label}", active_inst.minecraft_version)),
+            Some(player_head_url),
+            Some(player_head_text),
         )
     } else {
         let (det, sta) = match st.active_screen.as_str() {
@@ -311,7 +344,11 @@ pub fn sync_discord_presence_parts(
                 "Pumpkin Launcher".to_string(),
             ),
             _ => (
-                "Di Pumpkin Launcher".to_string(),
+                if !server_short.is_empty() {
+                    server_short.to_string()
+                } else {
+                    "Di Pumpkin Launcher".to_string()
+                },
                 if !st.is_online {
                     format!("Mode Offline • {}", active_inst.name)
                 } else {
@@ -326,8 +363,8 @@ pub fn sync_discord_presence_parts(
             det,
             sta,
             st.launcher_started_at,
-            None,
-            None,
+            Some(player_head_url),
+            Some(player_head_text),
         )
     };
 
@@ -337,8 +374,8 @@ pub fn sync_discord_presence_parts(
         details,
         state,
         start_timestamp,
-        large_image: "pumpkin_logo".to_string(),
-        large_text: format!("Pumpkin Launcher • {}", active_inst.name),
+        large_image,
+        large_text,
         small_image,
         small_text,
     });
