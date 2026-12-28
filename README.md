@@ -1,31 +1,49 @@
-# Pumpkin Launcher (Tauri v2 + React + Tailwind)
+# Pumpkin Launcher
 
-Launcher Minecraft native ringan dan **portabel (ala ATLauncher)** berbasis **Tauri v2 (Rust backend + WebView2 React/Tailwind UI)** dan **`lighty-launcher`** untuk komunitas **PumpkinCraft / SkyCore**.
+Lightweight, portable, open-source **Minecraft: Java Edition** launcher built with **Rust**, **Tauri v2**, **React**, **Tailwind CSS**, and [`lighty-launcher`](https://crates.io/crates/lighty-launcher) for the **PumpkinCraft / Pumpkin Project** community ([pumpkinproject.my.id](https://pumpkinproject.my.id)).
 
-## Fitur Utama
-- **Official Minecraft Launcher + PumpkinCraft UI:** Sidebar navigasi, multi-background hero slideshow (Official PumpkinCraft Background dari web admin, upload kustom, atau panorama resmi Minecraft per versi), live server MOTD & daftar player online, serta bottom Play Dock dengan tombol 3D beveled **PLAY**.
-- **Multi-Instance Independen (ala ATLauncher):**
-  - Tab **Instances** untuk membuat, menduplikasi, pin, mengedit, mengelola mod, dan menghapus instance Minecraft secara terpisah (`instances/<id>/`).
-  - Pengurutan otomatis berdasarkan **Pin** & **terakhir dimainkan**, serta ikon server otomatis (fallback ke ikon `unknown_server.png` khas Minecraft).
-- **Mod Manager Per-Instance (Fabric & Modrinth):**
-  - Preset **Default Mods** (*Sodium, Fabric API, Lithium, FerriteCore, ImmediatelyFast, Entity Culling, Mod Menu, Iris Shaders*) + browser **Modrinth** + toggle `.jar` ↔ `.jar.disabled`.
-- **Dressing Room Multi-Akun (Cracked & Microsoft Premium) + Offline Mode:**
-  - Preview karakter 3D `skinview3d` akurat, cache skin/cape persisten (`cache/skins/`) untuk tampilan offline & Singleplayer, serta deteksi koneksi otomatis.
-- **Updates & Logs + Portable Self-Updater:**
-  - Sinkronisasi Patch Notes & cek versi terbaru dari website admin (`/api/launcher/patch-notes`), cache offline (`cache/patch-notes/`), **1-klik Update & Restart** (dukungan `.zip`/`.exe` + verifikasi SHA-256), serta live console logs dengan filter level.
-- **Discord Rich Presence & Single-Instance Lock:** Integrasi Discord IPC murni Rust dan pencegahan buka 2 window launcher bersamaan.
-- **Portable Mode:** Menyimpan `configs/`, `instances/`, `jre/`, dan `cache/` sejajar dengan `PumpkinLauncher.exe`.
+## Key Features
+- **Lightweight & Portable (Windows & Linux x86_64):** Native Tauri v2 desktop app (~11 MB) storing `configs/`, `instances/`, `jre/`, and `cache/` right alongside the executable — no installer required.
+- **Independent Multi-Instance Manager (ATLauncher-style):** Isolated `instances/<id>/` folders with independent Minecraft versions, Fabric/Vanilla loaders, RAM allocation, Java runtime (Temurin/Zulu/GraalVM/Liberica), pinning, and last-played sorting.
+- **Fabric Mod Manager & Modrinth Version Picker:** Built-in curated performance presets (*Sodium, Fabric API, Lithium, FerriteCore, ImmediatelyFast, Entity Culling, Mod Menu, Simple Voice Chat, Iris Shaders*), live Modrinth search, official mod icons, per-mod version pinning, and `.jar` ↔ `.jar.disabled` toggles.
+- **3D Dressing Room & Multi-Account (Microsoft Premium + Offline):** 1-click Microsoft OAuth 2.0 PKCE browser login with OS keyring token storage (Windows Credential Manager / Linux Secret Service), accurate `skinview3d` previews, and persistent offline skin caching.
+- **1-Click Self-Updater & Patch Notes:** Automated release checks with SHA-256 verification for both Windows and Linux, offline-cached patch notes, and live console logs.
+- **UI Scaling, Collapsible Sidebar, System Tray & Discord Rich Presence:** Native WebView zoom (`75%`–`150%`), compact icon-only sidebar toggle, minimize-to-tray while playing, live world map tab, vote hub, and pure-Rust Discord IPC Rich Presence.
 
-## Cara Build & Rilis
-```powershell
-cd d:\Project\skycore2\launcher
-npm.cmd install
-npm.cmd run build
-cargo test --manifest-path src-tauri\Cargo.toml
-cargo build --release --manifest-path src-tauri\Cargo.toml --features custom-protocol
+## Download
+Official builds are published via [GitHub Releases](https://github.com/LowScarlet/pumpkin-launcher/releases) and the [Pumpkin Project Download Page](https://pumpkinproject.my.id/download/pumpkin-launcher).
+
+## Code Signing Policy
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+### Team Roles
+- **Committers / Authors:** [@LowScarlet](https://github.com/LowScarlet) and open-source contributors (e.g. [@Acvetum](https://github.com/Acvetum))
+- **Reviewers:** [@LowScarlet](https://github.com/LowScarlet)
+- **Approvers:** [@LowScarlet](https://github.com/LowScarlet)
+
+All official release binaries are built automatically from tagged commits in this public repository via [GitHub Actions](.github/workflows/release.yml) and published with `SHA256SUMS.txt` checksums.
+
+## Privacy Policy
+Pumpkin Launcher does not collect telemetry or transmit personal credentials to Pumpkin Project servers. Read the full [Privacy Policy](./PRIVACY.md).
+
+## Build from Source
+### Prerequisites
+- [Node.js 20+](https://nodejs.org/)
+- [Rust stable toolchain](https://rustup.rs/)
+- On Linux: `libwebkit2gtk-4.1-dev`, `libxdo-dev`, `libssl-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `pkg-config`
+
+### Commands
+```bash
+npm ci
+npm run build
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
 ```
 
-Untuk rilis versi baru secara otomatis (bump versi, build frontend & release, buat ZIP portable, dan hitung SHA-256):
+Windows local release helper:
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\release.ps1 -Version 0.3.0
+powershell -ExecutionPolicy Bypass -File .\release.ps1 -Version 1.0.5
 ```
+
+## License
+Released under the [MIT License](./LICENSE).

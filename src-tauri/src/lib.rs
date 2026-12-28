@@ -4,6 +4,7 @@ mod backend;
 mod config;
 mod discord_rpc;
 mod mods;
+mod ms_pkce;
 mod official_bg;
 mod patch_notes;
 mod rust_edition;

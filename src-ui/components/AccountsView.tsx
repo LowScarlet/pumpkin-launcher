@@ -939,9 +939,9 @@ export function AccountsView({
                       </span>
                     ) : (
                       <span>
-                        Klik tombol di bawah untuk memulai login Microsoft Device Code. Akun akan
-                        otomatis disimpan sebagai slot Premium baru lengkap dengan skin &amp; cape
-                        asli dari Mojang.
+                        Klik tombol di bawah untuk login langsung lewat browser Microsoft tanpa
+                        perlu memasukkan kode. Akun akan otomatis disimpan sebagai slot Premium
+                        baru lengkap dengan skin &amp; cape asli dari Mojang.
                       </span>
                     )}
                   </div>

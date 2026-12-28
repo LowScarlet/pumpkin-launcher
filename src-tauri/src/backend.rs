@@ -25,6 +25,7 @@ use crate::discord_rpc::{
     DiscordRpcManager, DiscordRpcStatus, PresencePayload, parse_mc_presence_log, unix_now_secs,
 };
 use crate::mods::{check_modrinth_compat, fetch_fabric_versions, sync_mod_toggles_on_disk};
+use crate::ms_pkce::authenticate_microsoft_pkce;
 use crate::servers_dat::ensure_server_registered;
 use crate::skins::sync_offline_skin_resource_pack;
 
@@ -478,28 +479,50 @@ pub async fn run_ms_device_login(
         s.busy = true;
         s.last_error = None;
         s.device_code = None;
-        s.phase = "Meminta kode login Microsoft...".to_string();
-        s.push_log("[Auth] Memulai Microsoft Device Code Flow...");
+        s.phase = "Membuka browser untuk login Microsoft...".to_string();
+        s.push_log("[Auth] Memulai Microsoft OAuth 2.0 PKCE (1-klik browser login)...");
     }
     emit_inner_snapshot(&inner, &app);
 
-    let mut auth = MicrosoftAuth::new(client_id).with_keyring(KEYRING_SERVICE);
-    let cb_inner = Arc::clone(&inner);
-    let cb_app = app.clone();
-    auth.set_device_code_callback(move |code, url| {
-        if let Ok(mut s) = cb_inner.lock() {
-            s.device_code = Some(DeviceCodePrompt {
-                user_code: code.to_string(),
-                verification_uri: url.to_string(),
-            });
-            s.phase = format!("Masukkan kode {code} di browser Microsoft");
-            s.push_log(format!("[Auth] Buka {url} dan masukkan kode: {code}"));
+    let pkce_inner = Arc::clone(&inner);
+    let pkce_app = app.clone();
+    let refresh_res = authenticate_microsoft_pkce(client_id, move |auth_url| {
+        if let Ok(mut s) = pkce_inner.lock() {
+            s.phase = "Menunggu konfirmasi login di browser Microsoft...".to_string();
+            s.push_log("[Auth] Browser dibuka — silakan selesaikan login Microsoft di browser.");
         }
-        open_url_in_browser(url);
-        emit_inner_snapshot(&cb_inner, &cb_app);
-    });
+        emit_inner_snapshot(&pkce_inner, &pkce_app);
+        open_url_in_browser(auth_url);
+    })
+    .await;
 
-    let result = auth.authenticate(Some(&event_bus)).await;
+    let refresh_secret = match refresh_res {
+        Ok(secret) => {
+            restore_main_window(&app);
+            if let Ok(mut s) = inner.lock() {
+                s.phase = "Memverifikasi profil Xbox & Minecraft...".to_string();
+                s.push_log("[Auth] Callback browser diterima, menukar token Xbox & Minecraft...");
+            }
+            emit_inner_snapshot(&inner, &app);
+            secret
+        }
+        Err(err) => {
+            if let Ok(mut s) = inner.lock() {
+                s.busy = false;
+                s.device_code = None;
+                s.last_error = Some(format!("Login Microsoft gagal: {err}"));
+                s.phase = "Login Microsoft gagal".to_string();
+                s.push_log(format!("[Auth] Error PKCE: {err}"));
+            }
+            emit_inner_snapshot(&inner, &app);
+            return;
+        }
+    };
+
+    let mut auth = MicrosoftAuth::new(client_id).with_keyring(KEYRING_SERVICE);
+    let result = auth
+        .authenticate_with_refresh_token(&refresh_secret, Some(&event_bus))
+        .await;
     match result {
         Ok(profile) => {
             let assigned_id = if let Ok(mut cfg) = config_state.lock() {
@@ -2230,8 +2253,13 @@ pub fn extract_motd_text(val: &serde_json::Value) -> Option<String> {
 pub fn open_url_in_browser(url: &str) {
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("cmd")
-            .args(["/c", "start", "", url])
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        // Use rundll32 url.dll,FileProtocolHandler instead of `cmd /c start` so `&` query
+        // separators in OAuth URLs are never truncated by cmd.exe.
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
     #[cfg(not(target_os = "windows"))]

@@ -23,8 +23,8 @@ pub struct ExtractedUpdate {
     pub webview_dll_bytes: Option<Vec<u8>>,
 }
 
-/// Pure-Rust SHA-256 (RFC 6234 / FIPS 180-4) returning lowercase 64-char hex.
-pub fn sha256_hex(data: &[u8]) -> String {
+/// Pure-Rust SHA-256 (RFC 6234 / FIPS 180-4) returning the raw 32-byte digest.
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -102,10 +102,20 @@ pub fn sha256_hex(data: &[u8]) -> String {
         h[7] = h[7].wrapping_add(hh);
     }
 
+    let mut digest = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    digest
+}
+
+/// Pure-Rust SHA-256 (RFC 6234 / FIPS 180-4) returning lowercase 64-char hex.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let digest = sha256_bytes(data);
     let mut out = String::with_capacity(64);
-    for word in h {
+    for b in digest {
         use std::fmt::Write;
-        let _ = write!(&mut out, "{word:08x}");
+        let _ = write!(&mut out, "{b:02x}");
     }
     out
 }
