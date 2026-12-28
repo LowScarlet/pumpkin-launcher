@@ -22,7 +22,7 @@ serde_json = "1.0"
 tauri = { version = "2.10", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
 tokio = { version = "1.0", features = ["full"] }
-zip = { version = "8", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]
