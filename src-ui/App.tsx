@@ -870,6 +870,9 @@ export default function App() {
           <RustInstancesView
             config={config}
             snapshot={snapshot}
+            isOnline={snapshot.is_online}
+            modsInstanceId={modsInstanceId}
+            onOpenModsForInstance={setModsInstanceId}
             onSelectInstance={selectInstance}
             onUpdateInstance={updateInstance}
             onConfigReplaced={(next) => {
@@ -881,6 +884,7 @@ export default function App() {
             }}
             onLaunchInstance={(id) => {
               selectInstance(id);
+              setModsInstanceId(null);
               setEditionTab("play");
               handleLaunch(id);
             }}

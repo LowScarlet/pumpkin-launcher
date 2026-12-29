@@ -346,3 +346,35 @@ export interface PumpkinServerHub {
   vote_sites: VoteSiteInfo[];
   from_cache: boolean;
 }
+
+export interface HorizonModVersion {
+  version: string;
+  published: string;
+  game: string;
+  changelog: string;
+  filename: string;
+  url: string;
+  size_bytes: number;
+  sha256: string;
+}
+
+export interface HorizonModItem {
+  id: string;
+  kind: string;
+  name: string;
+  summary: string;
+  authors: string[];
+  icon_url: string | null;
+  categories: string[];
+  tags: string[];
+  downloads: number;
+  source_url: string | null;
+  instant_installable: boolean;
+  versions: HorizonModVersion[];
+}
+
+export interface HorizonInstalledSummary {
+  files: InstalledModFile[];
+  native_voice_bundled: boolean;
+  native_mod_ids: string[];
+}

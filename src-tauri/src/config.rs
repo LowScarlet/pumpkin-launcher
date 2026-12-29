@@ -24,6 +24,10 @@ pub const DEFAULT_SERVER_PROD: &str = match option_env!("PUMPKIN_SERVER_IP") {
 };
 pub const DEFAULT_HORIZON_REPO: &str = "horizon-rust/horizon";
 pub const DEFAULT_HORIZON_TAG: &str = "nightly";
+/// Pre-built Horizon (Rust Edition) bundled with Simple Voice Chat native mod (`JKearnsl/voice-chat`),
+/// built via GitHub Actions (`build-horizon-voice.yml`) so players get 1-click voice chat without local compilation.
+pub const DEFAULT_HORIZON_VOICE_REPO: &str = "LowScarlet/pumpkin-launcher";
+pub const DEFAULT_HORIZON_VOICE_TAG: &str = "horizon-nightly";
 
 /// Compile-time Azure App Registration Client ID (Public Client / Device Code Flow).
 /// Set `PUMPKIN_MS_CLIENT_ID=<your-client-id>` when running `cargo build --release`
@@ -365,8 +369,8 @@ impl InstanceProfile {
             default_mods: Vec::new(),
             extra_modrinth_mods: Vec::new(),
             rust_source: RustClientSource::GitHubRelease,
-            rust_github_repo: DEFAULT_HORIZON_REPO.to_string(),
-            rust_release_tag: DEFAULT_HORIZON_TAG.to_string(),
+            rust_github_repo: DEFAULT_HORIZON_VOICE_REPO.to_string(),
+            rust_release_tag: DEFAULT_HORIZON_VOICE_TAG.to_string(),
             rust_executable_path: String::new(),
             rust_launch_args: String::new(),
             use_official_backgrounds: true,
@@ -469,15 +473,17 @@ impl InstanceProfile {
             && self.rust_executable_path.is_empty()
             && (self.rust_source == RustClientSource::Horizon
                 || self.rust_github_repo.is_empty()
-                || self.rust_github_repo.eq_ignore_ascii_case("PommeMC/Client"))
+                || self.rust_github_repo.eq_ignore_ascii_case("PommeMC/Client")
+                || (self.rust_github_repo.eq_ignore_ascii_case(DEFAULT_HORIZON_REPO)
+                    && (self.rust_release_tag.is_empty()
+                        || self.rust_release_tag.eq_ignore_ascii_case(DEFAULT_HORIZON_TAG))))
         {
-            // Upgrade previous default Rust instance to open-source horizon-rust/horizon
-            // standalone game client (`nightly`, Launch API 0.1.2) unless user configured a local binary.
+            // Upgrade default Rust instance to PumpkinCraft's pre-built Horizon + Simple Voice Chat
+            // release (`horizon-voice-nightly`, falls back automatically to upstream `horizon-rust/horizon`
+            // if the pre-built release is not yet published).
             self.rust_source = RustClientSource::GitHubRelease;
-            self.rust_github_repo = DEFAULT_HORIZON_REPO.to_string();
-            if self.rust_release_tag.is_empty() {
-                self.rust_release_tag = DEFAULT_HORIZON_TAG.to_string();
-            }
+            self.rust_github_repo = DEFAULT_HORIZON_VOICE_REPO.to_string();
+            self.rust_release_tag = DEFAULT_HORIZON_VOICE_TAG.to_string();
             if self.minecraft_version == DEFAULT_MC_VERSION {
                 self.minecraft_version = DEFAULT_RUST_MC_VERSION.to_string();
             }
@@ -485,9 +491,9 @@ impl InstanceProfile {
         } else if self.rust_source == RustClientSource::GitHubRelease
             && self.rust_github_repo.is_empty()
         {
-            self.rust_github_repo = DEFAULT_HORIZON_REPO.to_string();
+            self.rust_github_repo = DEFAULT_HORIZON_VOICE_REPO.to_string();
             if self.rust_release_tag.is_empty() {
-                self.rust_release_tag = DEFAULT_HORIZON_TAG.to_string();
+                self.rust_release_tag = DEFAULT_HORIZON_VOICE_TAG.to_string();
             }
         }
     }
@@ -982,6 +988,10 @@ impl LauncherConfig {
 
     pub fn instance_mods_dir(instance_id: &str) -> PathBuf {
         Self::instance_dir(instance_id).join("mods")
+    }
+
+    pub fn instance_horizon_mods_dir(instance_id: &str) -> PathBuf {
+        Self::instance_dir(instance_id).join("horizon-mods")
     }
 
     pub fn instance_bin_dir(instance_id: &str) -> PathBuf {

@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "pumpkin_presence",
+  "version": "1.0.0",
+  "name": "Pumpkin Presence Bridge",
+  "description": "Lightweight live presence reporter for Pumpkin Launcher (PLauncher) Discord Rich Presence.",
+  "authors": ["PumpkinProject"],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "dev.pumpkincraft.presence.PumpkinPresenceMod"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.14.0"
+  }
+}

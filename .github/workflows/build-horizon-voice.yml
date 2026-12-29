@@ -1,0 +1,240 @@
+name: Build Horizon Client
+
+on:
+  workflow_dispatch:
+    inputs:
+      horizon_tag:
+        description: "Horizon release tag (e.g. nightly)"
+        required: false
+        default: "nightly"
+        type: string
+      voice_mod_url:
+        description: "GitHub URL for built-in voice chat mod"
+        required: false
+        default: "https://github.com/JKearnsl/voice-chat"
+        type: string
+  schedule:
+    # Weekly refresh every Monday 03:00 WIB (Sunday 20:00 UTC)
+    - cron: "0 20 * * 0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Horizon (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Download latest Horizon Launcher CLI (Windows x64)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $headers = @{ "User-Agent" = "PumpkinLauncher-CI"; "Authorization" = "Bearer $env:GH_TOKEN" }
+          $rels = Invoke-RestMethod -Uri "https://api.github.com/repos/horizon-rust/horizon/releases?per_page=30" -Headers $headers
+          $launcherRel = $rels | Where-Object { $_.tag_name -like "launcher@*" } | Select-Object -First 1
+          if (-not $launcherRel) { throw "No launcher@* release found on horizon-rust/horizon" }
+          $asset = $launcherRel.assets | Where-Object { $_.name -eq "horizon-launcher-windows-x64.zip" } | Select-Object -First 1
+          if (-not $asset) { throw "horizon-launcher-windows-x64.zip not found in $($launcherRel.tag_name)" }
+          Write-Host "Using Horizon Launcher $($launcherRel.tag_name) -> $($asset.name)"
+          New-Item -ItemType Directory -Force -Path "C:\hcli" | Out-Null
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "C:\hcli\launcher.zip" -Headers $headers
+          Expand-Archive -Path "C:\hcli\launcher.zip" -DestinationPath "C:\hcli\bin" -Force
+          $exe = Get-ChildItem -Path "C:\hcli\bin" -Recurse -Filter "horizon-launcher.exe" | Select-Object -First 1
+          if (-not $exe) { throw "horizon-launcher.exe not found after extraction" }
+          "HORIZON_CLI=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install Horizon & Build Voice Chat Native Mod (Windows x64)
+        shell: pwsh
+        env:
+          HORIZON_LAUNCHER_HOME: C:\hbuild
+          HORIZON_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ inputs.horizon_tag || 'nightly' }}"
+          $modUrl = "${{ inputs.voice_mod_url || 'https://github.com/JKearnsl/voice-chat' }}"
+          New-Item -ItemType Directory -Force -Path $env:HORIZON_LAUNCHER_HOME | Out-Null
+
+          # horizon-launcher.exe is compiled with the Windows GUI subsystem;
+          # invoking it directly returns immediately without waiting, so use Start-Process -Wait.
+          function Invoke-HorizonCli([string[]]$ArgList, [string]$StepName) {
+            $out = "C:\hcli\$StepName-out.txt"
+            $err = "C:\hcli\$StepName-err.txt"
+            Write-Host "=== $StepName : horizon-launcher $($ArgList -join ' ') ==="
+            $p = Start-Process -FilePath $env:HORIZON_CLI -ArgumentList $ArgList -Wait -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err
+            if (Test-Path $out) { Get-Content $out | Write-Host }
+            if (Test-Path $err) { Get-Content $err | Write-Host }
+            if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+          }
+
+          Invoke-HorizonCli @("install", $tag) "install"
+
+          # Fetch vanilla Minecraft 26.4.1 client jar/json so `horizon-launcher prepare` can run headless in CI.
+          $mcRoot = "C:\hcli\mc-root"
+          New-Item -ItemType Directory -Force -Path "$mcRoot\versions\26.4.1" | Out-Null
+          $manifest = Invoke-RestMethod -Uri "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
+          $verEntry = $manifest.versions | Where-Object { $_.id -eq "26.4.1" } | Select-Object -First 1
+          if (-not $verEntry) { throw "Minecraft 26.4.1 not found in Mojang version manifest" }
+          Invoke-WebRequest -Uri $verEntry.url -OutFile "$mcRoot\versions\26.4.1\26.4.1.json"
+          $verJson = Get-Content "$mcRoot\versions\26.4.1\26.4.1.json" -Raw | ConvertFrom-Json
+          Invoke-WebRequest -Uri $verJson.downloads.client.url -OutFile "$mcRoot\versions\26.4.1\26.4.1.jar"
+
+          $installedVer = Get-ChildItem -Path "$env:HORIZON_LAUNCHER_HOME\versions" -Directory |
+            Where-Object { $_.Name -notlike ".*" } |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1 -ExpandProperty Name
+          if (-not $installedVer) { throw "No installed Horizon version directory found" }
+
+          Invoke-HorizonCli @("prepare", "--version", $installedVer, "--minecraft", $mcRoot) "prepare"
+          Invoke-HorizonCli @("mods", "add-github", $modUrl, "--trust-native-code") "add-mod"
+          Invoke-HorizonCli @("native-build", "--trust-native-code", "--verbose") "native-build"
+
+      - name: Package horizon-windows-x64.zip
+        shell: pwsh
+        run: |
+          $versionsDir = "C:\hbuild\versions"
+          $built = Get-ChildItem -Path $versionsDir -Recurse -Filter "native-mods.json" |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if (-not $built) {
+            Write-Host "Contents of $versionsDir:"
+            Get-ChildItem -Path $versionsDir -Recurse | Select-Object FullName
+            throw "native-mods.json not found under $versionsDir"
+          }
+          $builtDir = $built.Directory.FullName
+          Write-Host "Packaging built version directory: $builtDir"
+          Get-ChildItem -Path $builtDir | Format-Table Name, Length
+
+          $clientExe = Join-Path $builtDir "horizon-client.exe"
+          if (-not (Test-Path $clientExe)) { throw "horizon-client.exe missing in $builtDir" }
+
+          New-Item -ItemType Directory -Force -Path "artifacts-win" | Out-Null
+          $zipPath = (Resolve-Path "artifacts-win").Path + "\horizon-windows-x64.zip"
+          Compress-Archive -Path "$builtDir\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+          Write-Host "Created $zipPath ($([Math]::Round((Get-Item $zipPath).Length / 1MB, 1)) MB)"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-windows-x64
+          path: artifacts-win/horizon-windows-x64.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Horizon (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install ALSA dev libraries for Voice Chat audio
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config
+
+      - name: Download latest Horizon Launcher CLI (Linux x86_64)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/hcli/bin
+          URL=$(curl -fsSL \
+            -H "User-Agent: PumpkinLauncher-CI" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/horizon-rust/horizon/releases?per_page=30" | \
+            jq -r '[.[] | select(.tag_name | startswith("launcher@"))][0].assets[] | select(.name == "horizon-launcher-linux-x86_64.tar.gz") | .browser_download_url')
+          if [ -z "$URL" ] || [ "$URL" = "null" ]; then
+            echo "Failed to find horizon-launcher-linux-x86_64.tar.gz"
+            exit 1
+          fi
+          curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" "$URL" -o /tmp/hcli/launcher.tar.gz
+          tar -xzf /tmp/hcli/launcher.tar.gz -C /tmp/hcli/bin
+          CLI=$(find /tmp/hcli/bin -type f -name "horizon-launcher" | head -n 1)
+          if [ -z "$CLI" ]; then
+            echo "horizon-launcher binary not found"
+            exit 1
+          fi
+          chmod +x "$CLI"
+          echo "HORIZON_CLI=$CLI" >> "$GITHUB_ENV"
+
+      - name: Install Horizon & Build Voice Chat Native Mod (Linux x86_64)
+        env:
+          HORIZON_LAUNCHER_HOME: /tmp/hbuild
+          HORIZON_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.horizon_tag || 'nightly' }}"
+          MOD_URL="${{ inputs.voice_mod_url || 'https://github.com/JKearnsl/voice-chat' }}"
+          mkdir -p "$HORIZON_LAUNCHER_HOME"
+
+          echo "=== Installing Horizon ($TAG) ==="
+          "$HORIZON_CLI" install "$TAG"
+
+          echo "=== Fetching Minecraft 26.4.1 for headless prepare ==="
+          MC_ROOT="/tmp/hcli/mc-root"
+          mkdir -p "$MC_ROOT/versions/26.4.1"
+          VER_URL=$(curl -fsSL "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json" | jq -r '.versions[] | select(.id == "26.4.1") | .url')
+          curl -fsSL "$VER_URL" -o "$MC_ROOT/versions/26.4.1/26.4.1.json"
+          CLIENT_URL=$(jq -r '.downloads.client.url' "$MC_ROOT/versions/26.4.1/26.4.1.json")
+          curl -fsSL "$CLIENT_URL" -o "$MC_ROOT/versions/26.4.1/26.4.1.jar"
+
+          INSTALLED_VER=$(ls -1 "$HORIZON_LAUNCHER_HOME/versions" | grep -v '^\.' | head -n 1)
+          echo "=== Preparing Horizon ($INSTALLED_VER) ==="
+          "$HORIZON_CLI" prepare --version "$INSTALLED_VER" --minecraft "$MC_ROOT"
+
+          echo "=== Adding Voice Chat native mod ($MOD_URL) ==="
+          "$HORIZON_CLI" mods add-github "$MOD_URL" --trust-native-code
+
+          echo "=== Running native-build ==="
+          "$HORIZON_CLI" native-build --trust-native-code --verbose
+
+      - name: Package horizon-linux-x86_64.tar.gz
+        run: |
+          MANIFEST=$(find /tmp/hbuild/versions -name "native-mods.json" -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)
+          if [ -z "$MANIFEST" ]; then
+            find /tmp/hbuild/versions -maxdepth 3
+            echo "native-mods.json not found"
+            exit 1
+          fi
+          BUILT_DIR=$(dirname "$MANIFEST")
+          echo "Packaging built version directory: $BUILT_DIR"
+          ls -lh "$BUILT_DIR"
+          if [ ! -f "$BUILT_DIR/horizon-client" ]; then
+            echo "horizon-client missing in $BUILT_DIR"
+            exit 1
+          fi
+          mkdir -p artifacts-linux
+          tar -czf artifacts-linux/horizon-linux-x86_64.tar.gz -C "$BUILT_DIR" .
+          ls -lh artifacts-linux/horizon-linux-x86_64.tar.gz
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-linux-x86_64
+          path: artifacts-linux/horizon-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish horizon-nightly Release
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum horizon-windows-x64.zip horizon-linux-x86_64.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish pre-release tag horizon-nightly
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: horizon-nightly
+          name: "Horizon (Rust Edition)"
+          prerelease: true
+          make_latest: false
+          body: |
+            Horizon (Rust Edition) build for PumpkinCraft with built-in voice chat support.
+          files: |
+            dist/horizon-windows-x64.zip
+            dist/horizon-linux-x86_64.tar.gz
+            dist/SHA256SUMS.txt

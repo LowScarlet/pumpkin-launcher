@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
@@ -21,6 +21,185 @@ pub enum DiscordRpcStatus {
     MissingAppId,
     WaitingForDiscord,
     Connected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default)]
+pub struct LiveGamePresence {
+    pub screen: String,
+    pub server: Option<String>,
+    pub world: Option<String>,
+    pub dimension: Option<String>,
+    #[serde(skip)]
+    pub custom_zone: Option<String>,
+}
+
+impl LiveGamePresence {
+    pub fn is_menu(&self) -> bool {
+        let s = self.screen.trim().to_ascii_lowercase();
+        s.is_empty()
+            || s == "menu"
+            || s == "title"
+            || s == "multiplayer"
+            || s == "select_world"
+            || s == "connecting"
+    }
+
+    pub fn clean_server(&self) -> Option<String> {
+        if self.is_menu() {
+            return None;
+        }
+        let raw = self.server.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        Some(raw.strip_suffix(":25565").unwrap_or(raw).to_string())
+    }
+
+    pub fn format_state(&self) -> String {
+        if self.is_menu() {
+            return "Di Main Menu".to_string();
+        }
+        if let Some(ref zone) = self.custom_zone
+            && !zone.trim().is_empty()
+        {
+            return zone.clone();
+        }
+        if self.server.is_none()
+            && let Some(ref w) = self.world
+            && !w.trim().is_empty()
+        {
+            return format!("Singleplayer • {}", w.trim());
+        }
+        format_dimension_label(self.dimension.as_deref())
+    }
+}
+
+pub fn format_dimension_label(dim: Option<&str>) -> String {
+    let raw = dim.unwrap_or("").trim().to_ascii_lowercase();
+    if raw.is_empty() || raw.contains("overworld") {
+        return "Berada di Overworld".to_string();
+    }
+    if raw.contains("nether") {
+        return "Berada di Nether".to_string();
+    }
+    if raw.contains("the_end") || raw == "end" || raw.ends_with(":end") {
+        return "Berada di The End".to_string();
+    }
+    if raw.contains("catacomb") || raw.contains("dungeon") {
+        return "Berada di Ruined Catacomb".to_string();
+    }
+    if raw.contains("island") || raw.contains("skyblock") {
+        return "Berada di Pulau".to_string();
+    }
+    let bare = raw.rsplit(':').next().unwrap_or(&raw);
+    let pretty = bare
+        .split(['_', '-'])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if pretty.is_empty() {
+        "Berada di Overworld".to_string()
+    } else {
+        format!("Berada di {pretty}")
+    }
+}
+
+/// Extracts PumpkinCraft custom location zones from chat logs (e.g. Ruined Catacomb or Pulau).
+pub fn extract_custom_zone_from_log(line: &str) -> Option<String> {
+    let lower = line.to_lowercase();
+    if lower.contains("ruined catacomb") || line.contains("ʀᴜɪɴᴇᴅ ᴄᴀᴛᴀᴄᴏᴍʙ") {
+        return Some("Berada di Ruined Catacomb".to_string());
+    }
+    if lower.contains("memasuki pulau") || line.contains("ᴍᴇᴍᴀsᴜᴋɪ ᴘᴜʟᴀᴜ") {
+        return Some("Berada di Pulau".to_string());
+    }
+    if lower.contains("(overworld)")
+        || line.contains("(ᴏᴠᴇʀᴡᴏʀʟᴅ)")
+        || lower.contains("memasuki overworld")
+        || line.contains("ᴍᴇᴍᴀsᴜᴋɪ ᴏᴠᴇʀᴡᴏʀʟᴅ")
+    {
+        return Some("Berada di Overworld".to_string());
+    }
+    None
+}
+
+/// Parses Horizon's `status` JSON reply (from `--control-socket`) into a `LiveGamePresence`.
+/// Maps SRV-resolved host:port (e.g. `basic-4.mineidhost.com:19195`) back to the clean domain
+/// (`mc.pumpkinproject.my.id`) when matching the launched instance's resolved SRV target.
+pub fn parse_horizon_status_json(
+    json_str: &str,
+    instance_server_addr: &str,
+    resolved_srv_addr: Option<&str>,
+) -> Option<LiveGamePresence> {
+    let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    let raw_screen = val.get("screen").and_then(|v| v.as_str()).unwrap_or("");
+    let screen_lower = raw_screen.trim().to_ascii_lowercase();
+    let is_in_world = matches!(
+        screen_lower.as_str(),
+        "playing" | "hud" | "game" | "in_game" | "ingame" | "pause" | "paused" | "chat" | "inventory"
+    ) || (!screen_lower.is_empty()
+        && !screen_lower.contains("title")
+        && !screen_lower.contains("multiplayer")
+        && !screen_lower.contains("select_world")
+        && !screen_lower.contains("loading")
+        && val.get("player").is_some_and(|p| !p.is_null()));
+
+    let screen = if is_in_world {
+        "playing".to_string()
+    } else {
+        "menu".to_string()
+    };
+
+    let dimension = val
+        .get("dimension")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut server = val.get("server").and_then(|srv| {
+        if let Some(s) = srv.as_str() {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        } else if let Some(obj) = srv.as_object() {
+            obj.get("address")
+                .or_else(|| obj.get("host"))
+                .or_else(|| obj.get("addr"))
+                .and_then(|a| a.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+    });
+
+    if let (Some(live_srv), Some(resolved)) = (&server, resolved_srv_addr) {
+        let inst_clean = instance_server_addr.trim();
+        if !inst_clean.is_empty()
+            && (live_srv.eq_ignore_ascii_case(resolved)
+                || live_srv
+                    .strip_suffix(":25565")
+                    .unwrap_or(live_srv)
+                    .eq_ignore_ascii_case(resolved.strip_suffix(":25565").unwrap_or(resolved)))
+        {
+            server = Some(inst_clean.to_string());
+        }
+    }
+
+    Some(LiveGamePresence {
+        screen,
+        server,
+        world: None,
+        dimension,
+        custom_zone: None,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -522,7 +701,38 @@ fn rpc_worker_loop(
 
 #[cfg(test)]
 mod tests {
-    use super::{encode_ipc_frame, parse_mc_presence_log};
+    use super::{encode_ipc_frame, parse_horizon_status_json, parse_mc_presence_log};
+
+    #[test]
+    fn formats_live_presence_and_parses_horizon_status() {
+        let json = r#"{"screen":"playing","dimension":"minecraft:the_nether","server":{"address":"basic-4.mineidhost.com:19195"},"player":{"x":0}}"#;
+        let parsed = parse_horizon_status_json(
+            json,
+            "mc.pumpkinproject.my.id",
+            Some("basic-4.mineidhost.com:19195"),
+        )
+        .expect("horizon status");
+        assert_eq!(parsed.clean_server().as_deref(), Some("mc.pumpkinproject.my.id"));
+        assert_eq!(parsed.format_state(), "Berada di Nether");
+
+        let other = parse_horizon_status_json(
+            r#"{"screen":"playing","dimension":"minecraft:the_end","server":{"address":"play.hypixel.net:25565"},"player":{"x":1}}"#,
+            "mc.pumpkinproject.my.id",
+            Some("basic-4.mineidhost.com:19195"),
+        )
+        .expect("other server");
+        assert_eq!(other.clean_server().as_deref(), Some("play.hypixel.net"));
+        assert_eq!(other.format_state(), "Berada di The End");
+
+        let menu = parse_horizon_status_json(
+            r#"{"screen":"title","dimension":"minecraft:overworld","server":null}"#,
+            "mc.pumpkinproject.my.id",
+            None,
+        )
+        .expect("title screen");
+        assert_eq!(menu.clean_server(), None);
+        assert_eq!(menu.format_state(), "Di Main Menu");
+    }
 
     #[test]
     fn encodes_discord_ipc_little_endian_header() {

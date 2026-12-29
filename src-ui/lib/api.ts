@@ -8,6 +8,9 @@ import type {
   DiscordWidgetData,
   Edition,
   FabricLoaderOption,
+  HorizonInstalledSummary,
+  HorizonModItem,
+  HorizonModVersion,
   InstalledModFile,
   InstanceProfile,
   LauncherConfig,
@@ -36,6 +39,8 @@ export const DEFAULT_MC_VERSION = "26.3";
 export const DEFAULT_RUST_MC_VERSION = "26.4.1";
 export const DEFAULT_HORIZON_REPO = "horizon-rust/horizon";
 export const DEFAULT_HORIZON_TAG = "nightly";
+export const DEFAULT_HORIZON_VOICE_REPO = "LowScarlet/pumpkin-launcher";
+export const DEFAULT_HORIZON_VOICE_TAG = "horizon-nightly";
 export const DEFAULT_POMME_REPO = "PommeMC/Client";
 export const HORIZON_DOWNLOAD_URL = "https://github.com/horizon-rust/horizon/releases";
 export const HORIZON_GITHUB_URL = "https://github.com/horizon-rust/horizon";
@@ -130,6 +135,30 @@ export const api = {
     invoke<InstalledModFile[]>("toggle_installed_mod", { instanceId, filename, enable }),
   deleteInstalledMod: (instanceId: string, filename: string) =>
     invoke<InstalledModFile[]>("delete_installed_mod", { instanceId, filename }),
+  fetchHorizonModCatalog: (params?: {
+    query?: string;
+    kindFilter?: string;
+    limit?: number;
+    forceRefresh?: boolean;
+  }) =>
+    invoke<HorizonModItem[]>("fetch_horizon_mod_catalog", {
+      query: params?.query ?? "",
+      kindFilter: params?.kindFilter ?? "instant",
+      limit: params?.limit ?? 150,
+      forceRefresh: params?.forceRefresh ?? false,
+    }),
+  installHorizonMod: (instanceId: string, modId: string, version?: string | null) =>
+    invoke<HorizonModVersion>("install_horizon_mod", {
+      instanceId,
+      modId,
+      version: version ?? null,
+    }),
+  listInstalledHorizonMods: (instanceId: string) =>
+    invoke<HorizonInstalledSummary>("list_installed_horizon_mods", { instanceId }),
+  toggleInstalledHorizonMod: (instanceId: string, filename: string, enable: boolean) =>
+    invoke<InstalledModFile[]>("toggle_installed_horizon_mod", { instanceId, filename, enable }),
+  deleteInstalledHorizonMod: (instanceId: string, filename: string) =>
+    invoke<InstalledModFile[]>("delete_installed_horizon_mod", { instanceId, filename }),
   fetchRustReleases: (repo: string) =>
     invoke<RustReleaseOption[]>("fetch_rust_releases", { repo }),
   inspectRustBinary: (instanceId: string) =>
@@ -183,6 +212,7 @@ export const api = {
       | "instances"
       | "instance"
       | "mods"
+      | "horizon-mods"
       | "bin"
       | "screenshots"
       | "backgrounds"

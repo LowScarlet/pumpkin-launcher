@@ -26,10 +26,14 @@ use crate::backend::{
     sync_discord_presence_parts,
 };
 use crate::config::{
-    AuthMode, Edition, InstanceProfile, KEYRING_SERVICE, LauncherConfig, RustClientSource,
-    load_ms_refresh_token_for, save_ms_refresh_token_for, validate_offline_username,
+    AuthMode, DEFAULT_HORIZON_REPO, DEFAULT_HORIZON_TAG, DEFAULT_HORIZON_VOICE_REPO, Edition,
+    InstanceProfile, KEYRING_SERVICE, LauncherConfig, RustClientSource, load_ms_refresh_token_for,
+    save_ms_refresh_token_for, validate_offline_username,
 };
-use crate::discord_rpc::{DiscordRpcManager, parse_mc_presence_log, unix_now_secs};
+use crate::discord_rpc::{
+    DiscordRpcManager, extract_custom_zone_from_log, parse_horizon_status_json,
+    parse_mc_presence_log, unix_now_secs,
+};
 use crate::servers_dat::ensure_server_registered;
 
 const USER_AGENT: &str = "PumpkinLauncher/1.0 (https://pumpkinproject.my.id)";
@@ -110,6 +114,7 @@ fn http_client(timeout_secs: u64) -> anyhow::Result<Client> {
 pub async fn fetch_github_releases(repo: &str) -> anyhow::Result<Vec<RustReleaseOption>> {
     let cleaned = normalize_repo_slug(repo)?;
     let is_horizon_repo = cleaned.eq_ignore_ascii_case("horizon-rust/horizon");
+    let is_pumpkin_voice_repo = cleaned.eq_ignore_ascii_case(DEFAULT_HORIZON_VOICE_REPO);
     let url = format!("https://api.github.com/repos/{cleaned}/releases?per_page=30");
     let resp = http_client(15)?.get(&url).send().await?;
     if !resp.status().is_success() {
@@ -119,6 +124,11 @@ pub async fn fetch_github_releases(repo: &str) -> anyhow::Result<Vec<RustRelease
     let mut out = Vec::new();
     for rel in releases {
         if is_horizon_repo && is_non_game_horizon_tag(&rel.tag_name) {
+            continue;
+        }
+        if is_pumpkin_voice_repo
+            && !rel.tag_name.trim().to_ascii_lowercase().starts_with("horizon-")
+        {
             continue;
         }
         if let Some(asset) = pick_platform_asset(&rel.assets) {
@@ -372,8 +382,24 @@ pub async fn download_rust_release(
     repo: &str,
     requested_tag: &str,
 ) -> anyhow::Result<PathBuf> {
-    let releases = fetch_github_releases(repo).await?;
-    let req = requested_tag.trim();
+    let mut active_repo = repo.to_string();
+    let mut active_tag = requested_tag.to_string();
+    let mut releases = fetch_github_releases(&active_repo).await.unwrap_or_default();
+    if releases.is_empty()
+        && normalize_repo_slug(&active_repo)
+            .is_ok_and(|s| s.eq_ignore_ascii_case(DEFAULT_HORIZON_VOICE_REPO))
+    {
+        if let Ok(mut s) = inner.lock() {
+            s.push_log(
+                "[Horizon] Rilis Horizon PumpkinCraft belum tersedia; menggunakan horizon-rust/horizon (nightly)...",
+            );
+        }
+        emit_inner_snapshot(inner, app);
+        active_repo = DEFAULT_HORIZON_REPO.to_string();
+        active_tag = DEFAULT_HORIZON_TAG.to_string();
+        releases = fetch_github_releases(&active_repo).await?;
+    }
+    let req = active_tag.trim();
     let selected = if !req.is_empty() && req != "latest" {
         releases
             .iter()
@@ -390,7 +416,7 @@ pub async fn download_rust_release(
     }
     .ok_or_else(|| {
         anyhow::anyhow!(
-            "Tidak ditemukan rilis game client untuk sistem operasi ini di GitHub repo '{repo}'."
+            "Tidak ditemukan rilis game client untuk sistem operasi ini di GitHub repo '{active_repo}'."
         )
     })?;
 
@@ -400,7 +426,7 @@ pub async fn download_rust_release(
         s.total_bytes = selected.size_bytes;
         s.progress = (selected.size_bytes > 0).then_some(0.0);
         s.push_log(format!(
-            "[Rust] Mengunduh {} dari {repo} ({})...",
+            "[Rust] Mengunduh {} dari {active_repo} ({})...",
             selected.asset_name, selected.tag_name
         ));
     }
@@ -1328,7 +1354,13 @@ pub async fn run_rust_launch(
         prepared_resources_dir.as_deref(),
     );
 
+    let horizon_control_file = instance_dir.join(".horizon-control.json");
     if is_horizon_game {
+        let _ = std::fs::remove_file(&horizon_control_file);
+        args.push("--control".to_string());
+        args.push("--control-socket".to_string());
+        args.push(horizon_control_file.display().to_string());
+
         // Seed PumpkinCraft Radial Menu preset (Quick Actions + shortcuts) once for PumpkinCraft instances
         if crate::config::is_pumpkincraft_server_address(&instance.server_address)
             && let Ok(true) = crate::config::ensure_pumpkincraft_horizon_radial(&instance_dir)
@@ -1449,6 +1481,100 @@ pub async fn run_rust_launch(
         });
     }
 
+    // Poll Horizon's official `--control` TCP+token socket for live screen, dimension, and
+    // connected server address (works across all Horizon nightly builds without native mods).
+    if is_horizon_game {
+        let ctrl_file = horizon_control_file.clone();
+        let ctrl_stop = Arc::clone(&branding_stop);
+        let ctrl_inner = Arc::clone(&inner);
+        let ctrl_cfg = Arc::clone(&config_state);
+        let ctrl_rpc = Arc::clone(&discord_rpc);
+        let inst_srv_addr = instance.server_address.clone();
+        let resolved_srv = server_target.clone();
+        tauri::async_runtime::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            use tokio::net::TcpStream;
+
+            // Wait for Horizon to write `.horizon-control.json`
+            let mut endpoint: Option<(u16, String)> = None;
+            for _ in 0..80 {
+                if ctrl_stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Ok(raw) = std::fs::read_to_string(&ctrl_file)
+                    && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && let (Some(port), Some(token)) = (
+                        v.get("port").and_then(|p| p.as_u64()).and_then(|p| u16::try_from(p).ok()),
+                        v.get("token").and_then(|t| t.as_str()),
+                    )
+                {
+                    endpoint = Some((port, token.to_string()));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let Some((port, token)) = endpoint else {
+                return;
+            };
+
+            let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await else {
+                return;
+            };
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+
+            if write_half
+                .write_all(format!("auth {token}\n").as_bytes())
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let mut auth_reply = String::new();
+            if reader.read_line(&mut auth_reply).await.is_err() || !auth_reply.contains("\"ok\"") {
+                return;
+            }
+
+            let mut line = String::new();
+            while !ctrl_stop.load(Ordering::Relaxed) {
+                if write_half.write_all(b"status\n").await.is_err() {
+                    break;
+                }
+                line.clear();
+                match tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line)).await
+                {
+                    Ok(Ok(n)) if n > 0 => {
+                        if let Some(mut parsed) = parse_horizon_status_json(
+                            &line,
+                            &inst_srv_addr,
+                            resolved_srv.as_deref(),
+                        ) {
+                            let mut changed = false;
+                            if let Ok(mut s) = ctrl_inner.lock() {
+                                if let Some(ref prev) = s.live_presence
+                                    && !parsed.is_menu()
+                                    && prev.dimension == parsed.dimension
+                                    && prev.server == parsed.server
+                                {
+                                    parsed.custom_zone = prev.custom_zone.clone();
+                                }
+                                if s.live_presence.as_ref() != Some(&parsed) {
+                                    s.live_presence = Some(parsed);
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                sync_discord_presence_parts(&ctrl_cfg, &ctrl_inner, &ctrl_rpc);
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+    }
+
     // Tail Horizon's `logs/latest.log` so chat & dimension transitions (which Horizon writes
     // to latest.log rather than stdout) update Discord Rich Presence live!
     if is_horizon_game {
@@ -1494,6 +1620,20 @@ pub async fn run_rust_launch(
                     {
                         s.in_game_status = Some(next_status);
                         changed = true;
+                    }
+                    if let Some(zone) = extract_custom_zone_from_log(&line)
+                        && let Ok(mut s) = tail_inner.lock()
+                        && let Some(ref mut lp) = s.live_presence
+                    {
+                        let next_zone = if zone == "Berada di Overworld" {
+                            None
+                        } else {
+                            Some(zone)
+                        };
+                        if lp.custom_zone != next_zone {
+                            lp.custom_zone = next_zone;
+                            changed = true;
+                        }
                     }
                     line.clear();
                 }
@@ -1582,6 +1722,9 @@ pub async fn run_rust_launch(
 
     let status = child.wait().await;
     branding_stop.store(true, Ordering::Relaxed);
+    if is_horizon_game {
+        let _ = std::fs::remove_file(&horizon_control_file);
+    }
     if let Ok(mut s) = inner.lock() {
         if s.running_pid == Some(pid) || pid == 0 {
             s.running_pid = None;
@@ -1590,6 +1733,7 @@ pub async fn run_rust_launch(
             s.running_native_child = false;
             s.game_started_at = None;
             s.in_game_status = None;
+            s.live_presence = None;
         }
         match status {
             Ok(code) => {

@@ -5,6 +5,7 @@ import {
   ExternalLink,
   FolderOpen,
   Layers,
+  Package,
   Pencil,
   Play,
   Plus,
@@ -35,10 +36,14 @@ import type {
   RustReleaseOption,
 } from "../types";
 import { BackgroundsEditor } from "./BackgroundsEditor";
+import { RustModsView } from "./RustModsView";
 
 interface RustInstancesViewProps {
   config: LauncherConfig;
   snapshot: RuntimeSnapshot;
+  isOnline: boolean;
+  modsInstanceId: string | null;
+  onOpenModsForInstance: (id: string | null) => void;
   onSelectInstance: (id: string) => void;
   onUpdateInstance: (id: string, patch: Partial<InstanceProfile>) => void;
   onConfigReplaced: (cfg: LauncherConfig) => void;
@@ -75,6 +80,9 @@ const SOURCE_PRESETS: {
 export function RustInstancesView({
   config,
   snapshot,
+  isOnline,
+  modsInstanceId,
+  onOpenModsForInstance,
   onSelectInstance,
   onUpdateInstance,
   onConfigReplaced,
@@ -222,6 +230,27 @@ export function RustInstancesView({
       }));
     }
   };
+
+  const modsTarget = modsInstanceId
+    ? rustInstances.find((i) => i.id === modsInstanceId) ?? null
+    : null;
+
+  if (modsTarget) {
+    return (
+      <RustModsView
+        config={config}
+        instance={modsTarget}
+        isOnline={isOnline}
+        onSelectInstance={(id) => {
+          onSelectInstance(id);
+          onOpenModsForInstance(id);
+        }}
+        onBack={() => onOpenModsForInstance(null)}
+        onLaunchInstance={onLaunchInstance}
+        onOpenExternal={onOpenExternal}
+      />
+    );
+  }
 
   return (
     <div className="flex-1 overflow-y-auto p-6 space-y-4">
@@ -408,7 +437,28 @@ export function RustInstancesView({
           const binStatus = binaryStatusMap[inst.id];
           const repoReleases = releasesByRepo[inst.rust_github_repo.trim()] ?? [];
 
-          return (
+          const modsTarget = modsInstanceId
+    ? rustInstances.find((i) => i.id === modsInstanceId) ?? null
+    : null;
+
+  if (modsTarget) {
+    return (
+      <RustModsView
+        config={config}
+        instance={modsTarget}
+        isOnline={isOnline}
+        onSelectInstance={(id) => {
+          onSelectInstance(id);
+          onOpenModsForInstance(id);
+        }}
+        onBack={() => onOpenModsForInstance(null)}
+        onLaunchInstance={onLaunchInstance}
+        onOpenExternal={onOpenExternal}
+      />
+    );
+  }
+
+  return (
             <div
               key={inst.id}
               className={`mc-card overflow-hidden transition-colors ${
@@ -513,6 +563,19 @@ export function RustInstancesView({
                       <span>Unduh Horizon</span>
                     </button>
                   ) : null}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectInstance(inst.id);
+                      onOpenModsForInstance(inst.id);
+                    }}
+                    className="px-3 py-1.5 text-xs bg-[#26262c] hover:bg-[#32323a] border border-sky-500/60 text-sky-300 inline-flex items-center gap-1.5"
+                    title="Kelola Horizon Mods (.hmod)"
+                  >
+                    <Package className="w-3.5 h-3.5" />
+                    <span>Mods</span>
+                  </button>
 
                   <button
                     type="button"

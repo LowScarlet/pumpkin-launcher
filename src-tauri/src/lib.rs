@@ -3,6 +3,7 @@
 mod backend;
 mod config;
 mod discord_rpc;
+mod horizon_mods;
 mod mods;
 mod ms_pkce;
 mod official_bg;
@@ -30,6 +31,7 @@ use config::{
     clear_ms_refresh_token_for, default_hero_backgrounds, default_mods_catalog,
     validate_offline_username,
 };
+use horizon_mods::{HorizonInstalledSummary, HorizonModItem, HorizonModVersion};
 use lighty_launcher::prelude::{AppState, InstanceControl, Loader};
 use mods::{
     FabricLoaderOption, InstalledModFile, ModCompatInfo, ModrinthSearchItem, ModrinthVersionItem,
@@ -786,6 +788,67 @@ fn delete_installed_mod(
 }
 
 #[tauri::command]
+async fn fetch_horizon_mod_catalog(
+    query: Option<String>,
+    kind_filter: Option<String>,
+    limit: Option<usize>,
+    force_refresh: Option<bool>,
+) -> Result<Vec<HorizonModItem>, String> {
+    horizon_mods::search_horizon_mods(
+        query.as_deref().unwrap_or(""),
+        kind_filter.as_deref().unwrap_or("instant"),
+        limit.unwrap_or(150),
+        force_refresh.unwrap_or(false),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn install_horizon_mod(
+    instance_id: String,
+    mod_id: String,
+    version: Option<String>,
+) -> Result<HorizonModVersion, String> {
+    let dir = LauncherConfig::instance_horizon_mods_dir(&instance_id);
+    horizon_mods::install_horizon_mod_file(&dir, &mod_id, version.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_installed_horizon_mods(instance_id: String) -> Result<HorizonInstalledSummary, String> {
+    let mods_dir = LauncherConfig::instance_horizon_mods_dir(&instance_id);
+    let bin_dir = LauncherConfig::instance_bin_dir(&instance_id);
+    let files = horizon_mods::list_installed_horizon_mod_files(&mods_dir);
+    let (native_voice_bundled, native_mod_ids) = horizon_mods::inspect_bundled_native_mods(&bin_dir);
+    Ok(HorizonInstalledSummary {
+        files,
+        native_voice_bundled,
+        native_mod_ids,
+    })
+}
+
+#[tauri::command]
+fn toggle_installed_horizon_mod(
+    instance_id: String,
+    filename: String,
+    enable: bool,
+) -> Result<Vec<InstalledModFile>, String> {
+    let dir = LauncherConfig::instance_horizon_mods_dir(&instance_id);
+    horizon_mods::toggle_horizon_mod_file(&dir, &filename, enable).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_installed_horizon_mod(
+    instance_id: String,
+    filename: String,
+) -> Result<Vec<InstalledModFile>, String> {
+    let dir = LauncherConfig::instance_horizon_mods_dir(&instance_id);
+    horizon_mods::delete_horizon_mod_file(&dir, &filename).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn fetch_rust_releases(repo: String) -> Result<Vec<RustReleaseOption>, String> {
     rust_edition::fetch_github_releases(&repo)
         .await
@@ -1375,6 +1438,7 @@ fn open_folder(
         "root" => LauncherConfig::root_dir(),
         "instances" => LauncherConfig::instances_dir(),
         "mods" => LauncherConfig::instance_mods_dir(&active_id),
+        "horizon-mods" => LauncherConfig::instance_horizon_mods_dir(&active_id),
         "bin" => LauncherConfig::instance_bin_dir(&active_id),
         "screenshots" => LauncherConfig::instance_screenshots_dir(&active_id),
         "backgrounds" => LauncherConfig::instance_backgrounds_dir(&active_id),
@@ -1633,6 +1697,11 @@ pub fn run() {
             list_installed_mods,
             toggle_installed_mod,
             delete_installed_mod,
+            fetch_horizon_mod_catalog,
+            install_horizon_mod,
+            list_installed_horizon_mods,
+            toggle_installed_horizon_mod,
+            delete_installed_horizon_mod,
             fetch_rust_releases,
             inspect_rust_binary,
             download_rust_release,

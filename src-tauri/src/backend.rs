@@ -22,7 +22,8 @@ use crate::config::{
     validate_offline_username,
 };
 use crate::discord_rpc::{
-    DiscordRpcManager, DiscordRpcStatus, PresencePayload, parse_mc_presence_log, unix_now_secs,
+    DiscordRpcManager, DiscordRpcStatus, LiveGamePresence, PresencePayload,
+    extract_custom_zone_from_log, parse_mc_presence_log, unix_now_secs,
 };
 use crate::mods::{check_modrinth_compat, fetch_fabric_versions, sync_mod_toggles_on_disk};
 use crate::ms_pkce::authenticate_microsoft_pkce;
@@ -32,6 +33,9 @@ use crate::skins::sync_offline_skin_resource_pack;
 const MAX_LOG_LINES: usize = 600;
 const EVENT_SNAPSHOT: &str = "launcher://snapshot";
 pub const EVENT_CONFIG: &str = "launcher://config";
+const PUMPKIN_PRESENCE_MOD_JAR: &[u8] = include_bytes!("../resources/pumpkin-presence.jar");
+const PUMPKIN_PRESENCE_MOD_FILENAME: &str = "pumpkin-presence.jar";
+const PUMPKIN_PRESENCE_STATE_FILE: &str = ".pumpkin-presence.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceCodePrompt {
@@ -112,6 +116,7 @@ pub struct BackendInner {
     pub game_started_at: Option<u64>,
     pub active_screen: String,
     pub in_game_status: Option<String>,
+    pub live_presence: Option<LiveGamePresence>,
     pub busy: bool,
     pub phase: String,
     pub progress: Option<f32>,
@@ -137,6 +142,7 @@ impl Default for BackendInner {
             game_started_at: None,
             active_screen: "play".to_string(),
             in_game_status: None,
+            live_presence: None,
             busy: false,
             phase: "Siap dijalankan".to_string(),
             progress: None,
@@ -249,22 +255,38 @@ pub fn sync_discord_presence_parts(
     };
 
     let web_base = LauncherConfig::effective_web_url();
-    let server_short = active_inst
+    let config_server_short = active_inst
         .server_address
         .trim()
         .strip_suffix(":25565")
         .unwrap_or(active_inst.server_address.trim());
-    let is_pumpkin_server =
-        crate::config::is_pumpkincraft_server_address(&active_inst.server_address);
 
-    // Large image: official server icon (PumpkinCraft web branding icon or public mcsrvstat icon)
-    let large_image = if is_pumpkin_server || server_short.is_empty() {
+    // When playing, prefer live server reported by Fabric mod / Horizon control socket
+    // so Discord IP & server icon update dynamically even if the player switches servers in-game.
+    let effective_server: String = if st.running_pid.is_some() {
+        if let Some(ref lp) = st.live_presence {
+            lp.clean_server().unwrap_or_default()
+        } else if st.in_game_status.as_deref() == Some("Di Main Menu") {
+            String::new()
+        } else {
+            config_server_short.to_string()
+        }
+    } else {
+        config_server_short.to_string()
+    };
+
+    let is_pumpkin_server =
+        crate::config::is_pumpkincraft_server_address(&effective_server);
+
+    // Large image: official server icon (PumpkinCraft branding icon, or public mcsrvstat icon
+    // which automatically falls back to Minecraft's default "no server icon" if a server has none).
+    let large_image = if is_pumpkin_server || effective_server.is_empty() {
         format!("{web_base}/api/server/branding/server-icon.png")
     } else {
-        format!("https://api.mcsrvstat.us/icon/{server_short}")
+        format!("https://api.mcsrvstat.us/icon/{effective_server}")
     };
-    let large_text = if !server_short.is_empty() {
-        format!("{} • {server_short}", active_inst.name)
+    let large_text = if !effective_server.is_empty() {
+        format!("{} • {effective_server}", active_inst.name)
     } else {
         format!("Pumpkin Launcher • {}", active_inst.name)
     };
@@ -278,17 +300,32 @@ pub fn sync_discord_presence_parts(
     let player_head_text = format!("{username} • MC {}", active_inst.minecraft_version);
 
     let (details, state, start_timestamp, small_image, small_text) = if st.running_pid.is_some() {
-        let base_state = if let Some(ref live) = st.in_game_status {
-            live.clone()
-        } else if st.is_online && active_inst.auto_join_server && !server_short.is_empty() {
-            "Berada di Overworld".to_string()
+        let (playing_details, base_state) = if let Some(ref lp) = st.live_presence {
+            let det = if !effective_server.is_empty() {
+                effective_server.clone()
+            } else if let Some(ref w) = lp.world
+                && !w.trim().is_empty()
+                && !lp.is_menu()
+            {
+                w.trim().to_string()
+            } else {
+                active_inst.name.clone()
+            };
+            (det, lp.format_state())
         } else {
-            "Di Main Menu".to_string()
-        };
-        let playing_details = if !server_short.is_empty() {
-            server_short.to_string()
-        } else {
-            active_inst.name.clone()
+            let sta = if let Some(ref live) = st.in_game_status {
+                live.clone()
+            } else if st.is_online && active_inst.auto_join_server && !effective_server.is_empty() {
+                "Berada di Overworld".to_string()
+            } else {
+                "Di Main Menu".to_string()
+            };
+            let det = if !effective_server.is_empty() {
+                effective_server.clone()
+            } else {
+                active_inst.name.clone()
+            };
+            (det, sta)
         };
         (
             playing_details,
@@ -299,8 +336,8 @@ pub fn sync_discord_presence_parts(
         )
     } else if st.busy {
         (
-            if !server_short.is_empty() {
-                server_short.to_string()
+            if !effective_server.is_empty() {
+                effective_server.clone()
             } else {
                 active_inst.name.clone()
             },
@@ -344,8 +381,8 @@ pub fn sync_discord_presence_parts(
                 "Pumpkin Launcher".to_string(),
             ),
             _ => (
-                if !server_short.is_empty() {
-                    server_short.to_string()
+                if !effective_server.is_empty() {
+                    effective_server.clone()
                 } else {
                     "Di Pumpkin Launcher".to_string()
                 },
@@ -941,6 +978,26 @@ pub async fn run_launch(
             "[Options] options.txt default dibuat untuk instances/{} (FOV {}, GUI Scale {})",
             instance.id, config.default_game_options.fov, config.default_game_options.gui_scale
         ));
+    }
+
+    // 2a-bis. Auto-bundle `pumpkin-presence.jar` into Fabric instances & start live presence poller
+    let _ = std::fs::remove_file(instance_dir.join(PUMPKIN_PRESENCE_STATE_FILE));
+    if instance.loader_mode == LoaderMode::Fabric {
+        let _ = std::fs::create_dir_all(&mods_dir);
+        let target_mod = mods_dir.join(PUMPKIN_PRESENCE_MOD_FILENAME);
+        let needs_write = std::fs::metadata(&target_mod)
+            .map(|m| m.len() != PUMPKIN_PRESENCE_MOD_JAR.len() as u64)
+            .unwrap_or(true);
+        if needs_write {
+            let _ = std::fs::write(&target_mod, PUMPKIN_PRESENCE_MOD_JAR);
+        }
+        spawn_java_presence_poller(
+            instance_dir.join(PUMPKIN_PRESENCE_STATE_FILE),
+            instance.id.clone(),
+            Arc::clone(&config_state),
+            Arc::clone(&inner),
+            Arc::clone(&discord_rpc),
+        );
     }
 
     // 2b. Sync offline skin Resource Pack (`PumpkinSkinCache.zip`):
@@ -2493,6 +2550,7 @@ fn handle_library_event(
                 s.running_edition = None;
                 s.game_started_at = None;
                 s.in_game_status = None;
+                s.live_presence = None;
                 presence_changed = true;
             }
             let code_label = ev
@@ -2529,12 +2587,92 @@ fn handle_library_event(
                     s.in_game_status = Some(live_status);
                     presence_changed = true;
                 }
+                if let Some(zone) = extract_custom_zone_from_log(&ev.line)
+                    && let Some(ref mut lp) = s.live_presence
+                {
+                    let next_zone = if zone == "Berada di Overworld" {
+                        None
+                    } else {
+                        Some(zone)
+                    };
+                    if lp.custom_zone != next_zone {
+                        lp.custom_zone = next_zone;
+                        presence_changed = true;
+                    }
+                }
             }
             s.push_log(format!("{prefix} {}", ev.line));
         }
         _ => {}
     }
     presence_changed
+}
+
+fn spawn_java_presence_poller(
+    state_file: PathBuf,
+    instance_id: String,
+    config_state: Arc<Mutex<LauncherConfig>>,
+    inner: Arc<Mutex<BackendInner>>,
+    discord_rpc: Arc<Mutex<Option<Arc<DiscordRpcManager>>>>,
+) {
+    tauri::async_runtime::spawn(async move {
+        let mut last_raw = String::new();
+        // Wait up to 90s for game to launch, then keep polling while this instance is running.
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let active = inner
+                .lock()
+                .map(|s| s.running_instance_id.as_deref() == Some(instance_id.as_str()))
+                .unwrap_or(false);
+            if !active {
+                return;
+            }
+            if inner.lock().map(|s| s.running_pid.is_some()).unwrap_or(false) {
+                break;
+            }
+        }
+
+        loop {
+            let still_running = inner
+                .lock()
+                .map(|s| {
+                    s.running_pid.is_some()
+                        && s.running_instance_id.as_deref() == Some(instance_id.as_str())
+                })
+                .unwrap_or(false);
+            if !still_running {
+                let _ = std::fs::remove_file(&state_file);
+                return;
+            }
+
+            if let Ok(raw) = std::fs::read_to_string(&state_file)
+                && raw != last_raw
+                && let Ok(mut parsed) = serde_json::from_str::<LiveGamePresence>(&raw)
+            {
+                last_raw = raw;
+                let mut changed = false;
+                if let Ok(mut s) = inner.lock() {
+                    // Preserve PumpkinCraft custom chat zone while staying in the same dimension & server
+                    if let Some(ref prev) = s.live_presence
+                        && !parsed.is_menu()
+                        && prev.dimension == parsed.dimension
+                        && prev.server == parsed.server
+                    {
+                        parsed.custom_zone = prev.custom_zone.clone();
+                    }
+                    if s.live_presence.as_ref() != Some(&parsed) {
+                        s.live_presence = Some(parsed);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    sync_discord_presence_parts(&config_state, &inner, &discord_rpc);
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+    });
 }
 
 #[cfg(test)]
