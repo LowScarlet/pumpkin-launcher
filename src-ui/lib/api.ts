@@ -35,7 +35,7 @@ export const DEFAULT_WEB_URL = (
   import.meta.env.VITE_PUMPKIN_WEB_URL?.trim() || "https://pumpkinproject.my.id"
 ).replace(/\/+$/, "");
 export const DEFAULT_SERVER_LOCAL = "localhost:25565";
-export const DEFAULT_MC_VERSION = "26.3";
+export const DEFAULT_MC_VERSION = "26.4.1";
 export const DEFAULT_RUST_MC_VERSION = "26.4.1";
 export const DEFAULT_HORIZON_REPO = "horizon-rust/horizon";
 export const DEFAULT_HORIZON_TAG = "nightly";

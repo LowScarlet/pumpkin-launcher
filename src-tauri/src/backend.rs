@@ -75,6 +75,7 @@ pub enum ServerReachability {
         players_max: Option<u32>,
         players_sample: Vec<OnlinePlayerInfo>,
         favicon: Option<String>,
+        server_version: Option<String>,
     },
     Offline { error: String },
 }
@@ -725,6 +726,7 @@ pub async fn run_server_ping(
                 players_max: slp.as_ref().and_then(|info| info.players_max),
                 players_sample,
                 favicon,
+                server_version: slp.as_ref().and_then(|info| info.server_version.clone()),
             }
         }
         Ok(Err(err)) => {
@@ -1999,6 +2001,59 @@ struct MinecraftSlpInfo {
     players_max: Option<u32>,
     players_sample: Vec<OnlinePlayerInfo>,
     favicon: Option<String>,
+    server_version: Option<String>,
+}
+
+/// Extracts a single concrete Minecraft release version (e.g. `"26.4.1"` from `"Paper 26.4.1"`
+/// or `"1.21.4"` from `"Purpur 1.21.4"`). Returns `None` for multi-version proxies/ranges
+/// like `"1.8-1.21"` or `"Velocity 1.7.2-1.21.4"` so multi-version hubs never nag players.
+fn extract_single_mc_version(raw: &str) -> Option<String> {
+    let cleaned = strip_legacy_mc_codes(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Reject obvious multi-version ranges (e.g. "1.8-1.21", "1.8.x - 1.21.x", "1.20/1.21")
+    if trimmed.contains('-')
+        || trimmed.contains('~')
+        || trimmed.contains('/')
+        || trimmed.contains('x')
+        || trimmed.contains('X')
+        || trimmed.contains('*')
+    {
+        return None;
+    }
+    let mut found: Vec<String> = Vec::new();
+    for token in trimmed.split(|c: char| !c.is_ascii_digit() && c != '.') {
+        let t = token.trim_matches('.');
+        if t.is_empty() || !t.contains('.') {
+            continue;
+        }
+        let parts: Vec<&str> = t.split('.').collect();
+        if (parts.len() == 2 || parts.len() == 3)
+            && parts.iter().all(|p| !p.is_empty() && p.len() <= 4 && p.chars().all(|c| c.is_ascii_digit()))
+        {
+            found.push(t.to_string());
+        }
+    }
+    if found.len() == 1 {
+        found.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn strip_legacy_mc_codes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '§' {
+            let _ = chars.next();
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn is_valid_online_player_name(raw: &str) -> bool {
@@ -2290,6 +2345,11 @@ async fn query_minecraft_slp(
         .get("favicon")
         .and_then(|v| v.as_str())
         .and_then(sanitize_server_favicon);
+    let server_version = root
+        .get("version")
+        .and_then(|v| v.get("name"))
+        .and_then(|n| n.as_str())
+        .and_then(extract_single_mc_version);
 
     Ok(MinecraftSlpInfo {
         motd,
@@ -2297,6 +2357,7 @@ async fn query_minecraft_slp(
         players_max,
         players_sample,
         favicon,
+        server_version,
     })
 }
 
@@ -2678,10 +2739,20 @@ fn spawn_java_presence_poller(
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_motd_text, extract_slp_players_sample, normalize_server_addr, parse_doh_srv_json,
-        parse_raw_server_addr, read_varint_slice, should_lookup_minecraft_srv, split_host_port,
-        write_varint,
+        extract_motd_text, extract_single_mc_version, extract_slp_players_sample,
+        normalize_server_addr, parse_doh_srv_json, parse_raw_server_addr, read_varint_slice,
+        should_lookup_minecraft_srv, split_host_port, write_varint,
     };
+
+    #[test]
+    fn extracts_single_server_mc_version_and_ignores_ranges() {
+        assert_eq!(extract_single_mc_version("Paper 26.4.1").as_deref(), Some("26.4.1"));
+        assert_eq!(extract_single_mc_version("26.4.1").as_deref(), Some("26.4.1"));
+        assert_eq!(extract_single_mc_version("§aPurpur 1.21.4").as_deref(), Some("1.21.4"));
+        assert_eq!(extract_single_mc_version("Requires MC 1.8 / 1.21"), None);
+        assert_eq!(extract_single_mc_version("Velocity 1.7.2-1.21.4"), None);
+        assert_eq!(extract_single_mc_version("BungeeCord 1.8.x-1.21.x"), None);
+    }
 
     #[test]
     fn parses_doh_srv_json_with_priority_weight_and_trailing_dot() {

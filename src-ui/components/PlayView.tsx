@@ -6,6 +6,7 @@ import {
   ExternalLink,
   Pin,
   Plus,
+  RefreshCw,
   ShoppingBag,
   Sparkles,
   Wrench,
@@ -45,6 +46,8 @@ interface PlayViewProps {
   snapshot: RuntimeSnapshot;
   isOnline: boolean;
   installedInstanceIds: string[];
+  serverUpdateTarget?: string | null;
+  onOpenServerUpdate?: () => void;
   onSelectInstance: (id: string) => void;
   onLaunch: (instanceId: string) => void;
   onStop: (pid: number, instanceId?: string) => void;
@@ -70,6 +73,8 @@ export function PlayView({
   snapshot,
   isOnline,
   installedInstanceIds,
+  serverUpdateTarget,
+  onOpenServerUpdate,
   onSelectInstance,
   onLaunch,
   onStop,
@@ -539,6 +544,18 @@ export function PlayView({
                 <span className="px-2 py-0.5 bg-[#141418]/85 border border-orange-500/70 text-orange-300 backdrop-blur-sm">
                   MC {instance.minecraft_version}
                 </span>
+
+                {!isRust && serverUpdateTarget && onOpenServerUpdate && (
+                  <button
+                    type="button"
+                    onClick={onOpenServerUpdate}
+                    title={`Server sudah di MC ${serverUpdateTarget} — klik untuk review mod & update instance`}
+                    className="px-2.5 py-0.5 bg-amber-950/90 hover:bg-amber-900/90 border border-amber-400/80 text-amber-200 inline-flex items-center gap-1.5 backdrop-blur-sm transition-colors animate-pulse hover:animate-none"
+                  >
+                    <RefreshCw className="w-3 h-3 text-amber-300" />
+                    <span>Server MC {serverUpdateTarget} • Update</span>
+                  </button>
+                )}
 
                 {isRust ? (
                   <>

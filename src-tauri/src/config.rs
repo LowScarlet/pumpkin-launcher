@@ -14,7 +14,7 @@ pub const DEFAULT_INSTANCE_ID: &str = "pumpkincraft";
 pub const DEFAULT_INSTANCE_NAME: &str = "PumpkinCraft";
 pub const DEFAULT_RUST_INSTANCE_ID: &str = "pumpkincraft-rust";
 pub const DEFAULT_RUST_INSTANCE_NAME: &str = "PumpkinCraft";
-pub const DEFAULT_MC_VERSION: &str = "26.3";
+pub const DEFAULT_MC_VERSION: &str = "26.4.1";
 pub const DEFAULT_RUST_MC_VERSION: &str = "26.4.1";
 /// Default production Minecraft server address for the official PumpkinCraft instance.
 /// Can be overridden at compile time via `PUMPKIN_SERVER_IP` (e.g. GitHub Actions repository variable).

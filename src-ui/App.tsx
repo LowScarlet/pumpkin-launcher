@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { AccountOnboardingView } from "./components/AccountOnboardingView";
 import { AccountsView } from "./components/AccountsView";
 import { CommunityView, prefetchDiscordWidget } from "./components/CommunityView";
+import { InstanceUpdateModal } from "./components/InstanceUpdateModal";
 import { InstancesView } from "./components/InstancesView";
 import { NewsConsoleView, type UpdatesSubTab } from "./components/NewsConsoleView";
 import { PlayView } from "./components/PlayView";
@@ -96,6 +97,11 @@ export default function App() {
   const [updateModalDismissed, setUpdateModalDismissed] = useState(false);
   const [updatingLauncher, setUpdatingLauncher] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [instanceUpdateModal, setInstanceUpdateModal] = useState<{
+    instanceId: string;
+    targetVersion: string;
+    launchAfterUpdate: boolean;
+  } | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const lastErrorRef = useRef<string | null>(null);
 
@@ -281,6 +287,22 @@ export default function App() {
     }
   };
 
+  const launchDirectly = async (targetId: string, overrideCfg?: LauncherConfig) => {
+    const baseCfg = overrideCfg ?? config;
+    if (!baseCfg) return;
+    const target = baseCfg.instances.find((i) => i.id === targetId);
+    let nextCfg = baseCfg;
+    if (target) {
+      nextCfg =
+        target.edition === "Rust"
+          ? { ...baseCfg, selected_rust_instance_id: target.id }
+          : { ...baseCfg, selected_instance_id: target.id };
+      setConfig(nextCfg);
+    }
+    await api.saveConfig(nextCfg);
+    await api.launchGame(targetId);
+  };
+
   const handleLaunch = async (instanceId?: string) => {
     if (!config) return;
     const ed: Edition = sidebar === "rust" ? "Rust" : lastEdition;
@@ -288,16 +310,46 @@ export default function App() {
       ed === "Rust" ? config.selected_rust_instance_id : config.selected_instance_id;
     const targetId = instanceId ?? defaultId;
     const target = config.instances.find((i) => i.id === targetId);
-    let nextCfg = config;
-    if (target) {
-      nextCfg =
-        target.edition === "Rust"
-          ? { ...config, selected_rust_instance_id: target.id }
-          : { ...config, selected_instance_id: target.id };
-      setConfig(nextCfg);
+
+    // If launching a Java instance whose server is online on a different concrete MC version,
+    // open the Instance Update & Mod Review Modal so the player can review mods & upgrade cleanly.
+    if (
+      target &&
+      target.edition === "Java" &&
+      target.server_address.trim() &&
+      snapshot.is_online &&
+      snapshot.server_status.kind === "online" &&
+      snapshot.server_status.server_version &&
+      snapshot.server_status.server_version.trim() !== target.minecraft_version.trim()
+    ) {
+      setInstanceUpdateModal({
+        instanceId: target.id,
+        targetVersion: snapshot.server_status.server_version.trim(),
+        launchAfterUpdate: true,
+      });
+      return;
     }
+
+    await launchDirectly(targetId);
+  };
+
+  const handleApplyInstanceUpdate = async (
+    updatedInstance: InstanceProfile,
+    launchNow: boolean
+  ) => {
+    if (!config) return;
+    const nextCfg: LauncherConfig = {
+      ...config,
+      instances: config.instances.map((i) =>
+        i.id === updatedInstance.id ? updatedInstance : i
+      ),
+    };
+    setConfig(nextCfg);
     await api.saveConfig(nextCfg);
-    await api.launchGame(targetId);
+    setInstanceUpdateModal(null);
+    if (launchNow) {
+      await launchDirectly(updatedInstance.id, nextCfg);
+    }
   };
 
   const openInstancesList = () => {
@@ -830,6 +882,29 @@ export default function App() {
             snapshot={snapshot}
             isOnline={snapshot.is_online}
             installedInstanceIds={installedInstanceIds}
+            serverUpdateTarget={
+              activeInstance.edition === "Java" &&
+              activeInstance.server_address.trim() &&
+              snapshot.is_online &&
+              snapshot.server_status.kind === "online" &&
+              snapshot.server_status.server_version &&
+              snapshot.server_status.server_version.trim() !==
+                activeInstance.minecraft_version.trim()
+                ? snapshot.server_status.server_version.trim()
+                : null
+            }
+            onOpenServerUpdate={() => {
+              if (
+                snapshot.server_status.kind === "online" &&
+                snapshot.server_status.server_version
+              ) {
+                setInstanceUpdateModal({
+                  instanceId: activeInstance.id,
+                  targetVersion: snapshot.server_status.server_version.trim(),
+                  launchAfterUpdate: false,
+                });
+              }
+            }}
             onSelectInstance={selectInstance}
             onLaunch={handleLaunch}
             onStop={(pid, instanceId) => api.stopGame(pid, instanceId)}
@@ -976,6 +1051,33 @@ export default function App() {
             onDismiss={() => setUpdateModalDismissed(true)}
           />
         )}
+
+      {/* Server Version Mismatch -> Instance Update & Mod Compatibility Review Modal */}
+      {instanceUpdateModal &&
+        (() => {
+          const modalInst = config.instances.find(
+            (i) => i.id === instanceUpdateModal.instanceId
+          );
+          if (!modalInst) return null;
+          return (
+            <InstanceUpdateModal
+              instance={modalInst}
+              targetVersion={instanceUpdateModal.targetVersion}
+              launchAfterUpdate={instanceUpdateModal.launchAfterUpdate}
+              onClose={() => setInstanceUpdateModal(null)}
+              onPlayOldVersion={
+                instanceUpdateModal.launchAfterUpdate
+                  ? () => {
+                      const id = instanceUpdateModal.instanceId;
+                      setInstanceUpdateModal(null);
+                      launchDirectly(id);
+                    }
+                  : undefined
+              }
+              onApplyUpdate={handleApplyInstanceUpdate}
+            />
+          );
+        })()}
     </div>
   );
 }

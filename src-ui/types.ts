@@ -132,6 +132,7 @@ export type ServerReachability =
       players_max?: number | null;
       players_sample?: OnlinePlayerInfo[];
       favicon?: string | null;
+      server_version?: string | null;
     }
   | { kind: "offline"; error: string };
 
