@@ -68,11 +68,11 @@ export function WorldMapView({
           <button
             type="button"
             onClick={handleRefresh}
-            title="Muat ulang peta"
+            title="Muat ulang / kembali ke peta utama"
             className="px-2.5 py-1.5 bg-[#212124] hover:bg-[#2c2c31] border border-stone-700 text-[11px] text-stone-200 inline-flex items-center gap-1.5 transition-colors"
           >
             <RefreshCw className="w-3.5 h-3.5" />
-            <span>Segarkan</span>
+            <span>Segarkan Peta</span>
           </button>
           <button
             type="button"
@@ -107,6 +107,7 @@ export function WorldMapView({
           src={WORLD_MAP_URL}
           title="Pumpkincraft Live Map"
           onLoad={() => setLoaded(true)}
+          sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox"
           className="block w-full h-full border-0 bg-[#0b0b0d]"
           allowFullScreen
         />

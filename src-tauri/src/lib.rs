@@ -1927,6 +1927,26 @@ fn open_path(path: &Path) {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn is_allowed_main_window_url(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "tauri" | "about" => true,
+        "http" | "https" => {
+            if url.host_str() == Some("tauri.localhost") {
+                return true;
+            }
+            #[cfg(debug_assertions)]
+            if matches!(url.host_str(), Some("localhost" | "127.0.0.1"))
+                && url.port() == Some(1420)
+            {
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 pub fn run() {
     if let Err(err) = AppState::init(APP_ID) {
         eprintln!("Failed to initialize AppState: {err}");
@@ -1954,12 +1974,29 @@ pub fn run() {
                     .min_inner_size(900.0, 580.0)
                     .center()
                     .resizable(true)
-                    .data_directory(webview_dir);
+                    .data_directory(webview_dir)
+                    .on_new_window(|url, _features| {
+                        if matches!(url.scheme(), "http" | "https") {
+                            open_url_in_browser(url.as_str());
+                        }
+                        tauri::webview::NewWindowResponse::Deny
+                    });
             #[cfg(target_os = "windows")]
             {
-                win_builder = win_builder.additional_browser_args(
-                    "--disable-background-networking --disable-features=msSmartScreenProtection,Translate,OptimizationHints,MediaRouter --renderer-process-limit=1 --js-flags=--max-old-space-size=160",
-                );
+                win_builder = win_builder
+                    .on_navigation(|url| {
+                        if is_allowed_main_window_url(url) {
+                            true
+                        } else {
+                            if matches!(url.scheme(), "http" | "https") {
+                                open_url_in_browser(url.as_str());
+                            }
+                            false
+                        }
+                    })
+                    .additional_browser_args(
+                        "--disable-background-networking --disable-features=msSmartScreenProtection,Translate,OptimizationHints,MediaRouter --renderer-process-limit=1 --js-flags=--max-old-space-size=160",
+                    );
             }
             let main_win = win_builder.build()?;
             let _ = main_win.set_zoom(config.ui_scale);
@@ -2200,4 +2237,34 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_allowed_main_window_url;
+
+    #[test]
+    fn allows_launcher_origins_and_blocks_external_sites() {
+        let allowed = [
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/",
+            "https://tauri.localhost/index.html",
+            "about:blank",
+        ];
+        for raw in allowed {
+            let url = tauri::Url::parse(raw).unwrap();
+            assert!(is_allowed_main_window_url(&url), "should allow {raw}");
+        }
+
+        let blocked = [
+            "https://pumpkinproject.my.id/",
+            "https://map.pumpkinproject.my.id/",
+            "https://discord.com/oauth2/authorize",
+            "http://example.com/",
+        ];
+        for raw in blocked {
+            let url = tauri::Url::parse(raw).unwrap();
+            assert!(!is_allowed_main_window_url(&url), "should block {raw}");
+        }
+    }
 }
