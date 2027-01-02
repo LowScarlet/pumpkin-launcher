@@ -275,14 +275,57 @@ export function ModsView({
   const [totalHits, setTotalHits] = useState(0);
   const [currentPage, setCurrentPage] = useState(1);
   const [selectedCategory, setSelectedCategory] = useState<string>("all");
-  const [browseNavMode, setBrowseNavMode] = useState<"scroll" | "pages">("scroll");
+  const [browseNavMode, setBrowseNavMode] = useState<"scroll" | "pages">(() => {
+    try {
+      return window.localStorage.getItem("pumpkin_mods_browse_nav") === "pages"
+        ? "pages"
+        : "scroll";
+    } catch {
+      return "scroll";
+    }
+  });
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchLoadingMore, setSearchLoadingMore] = useState(false);
   const [searchHasMore, setSearchHasMore] = useState(true);
   const [searchError, setSearchError] = useState<string | null>(null);
-  const [recommendedLayout, setRecommendedLayout] = useState<LayoutMode>("detail");
-  const [browseLayout, setBrowseLayout] = useState<LayoutMode>("compact");
-  const [installedLayout, setInstalledLayout] = useState<LayoutMode>("detail");
+  const [recommendedLayout, setRecommendedLayout] = useState<LayoutMode>(() => {
+    try {
+      return window.localStorage.getItem("pumpkin_mods_layout_rec") === "compact"
+        ? "compact"
+        : "detail";
+    } catch {
+      return "detail";
+    }
+  });
+  const [browseLayout, setBrowseLayout] = useState<LayoutMode>(() => {
+    try {
+      return window.localStorage.getItem("pumpkin_mods_layout_browse") === "detail"
+        ? "detail"
+        : "compact";
+    } catch {
+      return "compact";
+    }
+  });
+  const [installedLayout, setInstalledLayout] = useState<LayoutMode>(() => {
+    try {
+      return window.localStorage.getItem("pumpkin_mods_layout_installed") === "compact"
+        ? "compact"
+        : "detail";
+    } catch {
+      return "detail";
+    }
+  });
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("pumpkin_mods_browse_nav", browseNavMode);
+      window.localStorage.setItem("pumpkin_mods_layout_rec", recommendedLayout);
+      window.localStorage.setItem("pumpkin_mods_layout_browse", browseLayout);
+      window.localStorage.setItem("pumpkin_mods_layout_installed", installedLayout);
+    } catch {
+      // ignore storage errors
+    }
+  }, [browseNavMode, recommendedLayout, browseLayout, installedLayout]);
   const [pageInput, setPageInput] = useState("");
   const [scrollRows, setScrollRows] = useState(3);
   const browseScrollRef = useRef<HTMLDivElement | null>(null);
@@ -443,7 +486,7 @@ export function ModsView({
     try {
       const res = await api.exportInstancePreset(instance.id, true);
       setUpdateStatusMsg(
-        `Preset diekspor ke Downloads: ${res.filename} (${res.mods_count} mod aktif, ${formatBytes(res.size_bytes)})`
+        `Preset diekspor ke folder presets/: ${res.filename} (${res.mods_count} mod aktif, ${formatBytes(res.size_bytes)})`
       );
     } catch (err) {
       setUpdateStatusMsg(`Gagal export preset: ${String(err)}`);
@@ -1310,7 +1353,7 @@ export function ModsView({
             type="button"
             disabled={exportingPreset}
             onClick={handleExportPreset}
-            title="Export instance & daftar mod sebagai file .mrpack ke folder Downloads"
+            title="Export instance & daftar mod sebagai file .mrpack ke folder presets/ Pumpkin Launcher"
             className="px-3 py-1.5 text-xs bg-[#26262c] hover:bg-[#32323a] border border-[#3f3f48] text-stone-100 inline-flex items-center gap-1.5 disabled:opacity-40"
           >
             <Share2 className="w-3.5 h-3.5 text-sky-400" />
@@ -1616,13 +1659,25 @@ export function ModsView({
       {updateStatusMsg && (
         <div className="bg-[#1b2220] border border-[#3a5242] px-4 py-2 text-xs text-emerald-200 flex items-center justify-between gap-2">
           <span>{updateStatusMsg}</span>
-          <button
-            type="button"
-            onClick={() => setUpdateStatusMsg(null)}
-            className="text-stone-400 hover:text-white text-xs"
-          >
-            ✕
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {updateStatusMsg.includes("presets/") && (
+              <button
+                type="button"
+                onClick={() => api.openFolder("presets")}
+                className="px-2 py-0.5 bg-emerald-900/70 hover:bg-emerald-800 border border-emerald-600/70 text-[11px] text-emerald-100 inline-flex items-center gap-1"
+              >
+                <FolderOpen className="w-3 h-3" />
+                <span>Buka presets/</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setUpdateStatusMsg(null)}
+              className="text-stone-400 hover:text-white text-xs"
+            >
+              ✕
+            </button>
+          </div>
         </div>
       )}
 

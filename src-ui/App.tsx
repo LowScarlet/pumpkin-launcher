@@ -63,12 +63,21 @@ const INITIAL_SNAPSHOT: RuntimeSnapshot = {
 };
 
 const LAST_EDITION_STORAGE_KEY = "pumpkin_last_edition";
+const SIDEBAR_COLLAPSED_STORAGE_KEY = "pumpkin_sidebar_collapsed";
 
 function readInitialEdition(): Edition {
   try {
     return window.localStorage.getItem(LAST_EDITION_STORAGE_KEY) === "Rust" ? "Rust" : "Java";
   } catch {
     return "Java";
+  }
+}
+
+function readInitialSidebarCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === "1";
+  } catch {
+    return false;
   }
 }
 
@@ -92,7 +101,18 @@ export default function App() {
   const [modsInstanceId, setModsInstanceId] = useState<string | null>(null);
   const [installedInstanceIds, setInstalledInstanceIds] = useState<string[]>([]);
   const [checkingNet, setCheckingNet] = useState(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readInitialSidebarCollapsed);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        SIDEBAR_COLLAPSED_STORAGE_KEY,
+        sidebarCollapsed ? "1" : "0"
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }, [sidebarCollapsed]);
   const [donationDismissed, setDonationDismissed] = useState(false);
   const [updateModalDismissed, setUpdateModalDismissed] = useState(false);
   const [updatingLauncher, setUpdatingLauncher] = useState(false);

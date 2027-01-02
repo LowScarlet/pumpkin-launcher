@@ -57,7 +57,23 @@ export function PacksManagerPanel({
   const [loadingInstalled, setLoadingInstalled] = useState(false);
   const [localQuery, setLocalQuery] = useState("");
   const [localStatus, setLocalStatus] = useState<"all" | "enabled" | "disabled">("all");
-  const [layout, setLayout] = useState<"compact" | "detail">("compact");
+  const [layout, setLayout] = useState<"compact" | "detail">(() => {
+    try {
+      return window.localStorage.getItem("pumpkin_packs_layout") === "detail"
+        ? "detail"
+        : "compact";
+    } catch {
+      return "compact";
+    }
+  });
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("pumpkin_packs_layout", layout);
+    } catch {
+      // ignore storage errors
+    }
+  }, [layout]);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [filterMcVersion, setFilterMcVersion] = useState(!isShader);

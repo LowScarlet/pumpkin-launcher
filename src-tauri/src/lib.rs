@@ -1185,7 +1185,6 @@ fn delete_installed_pack(
 
 #[tauri::command]
 fn export_instance_preset(
-    app: AppHandle,
     state: State<'_, BackendState>,
     instance_id: String,
     include_configs: Option<bool>,
@@ -1196,10 +1195,7 @@ fn export_instance_preset(
             .cloned()
             .ok_or_else(|| "Instance tidak ditemukan.".to_string())?
     };
-    let out_dir = app
-        .path()
-        .download_dir()
-        .unwrap_or_else(|_| LauncherConfig::root_dir());
+    let out_dir = LauncherConfig::root_dir().join("presets");
     let inst_dir = LauncherConfig::instance_dir(&instance_id);
     mods::export_instance_preset_to_dir(&inst, &inst_dir, &out_dir, include_configs.unwrap_or(true))
         .map_err(|e| e.to_string())
@@ -1894,6 +1890,7 @@ fn open_folder(
     });
     let target = match kind.as_str() {
         "root" => LauncherConfig::root_dir(),
+        "presets" => LauncherConfig::root_dir().join("presets"),
         "instances" => LauncherConfig::instances_dir(),
         "mods" => LauncherConfig::instance_mods_dir(&active_id),
         "resourcepacks" => LauncherConfig::instance_dir(&active_id).join("resourcepacks"),

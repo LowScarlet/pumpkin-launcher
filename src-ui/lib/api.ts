@@ -293,6 +293,7 @@ export const api = {
   openFolder: (
     kind:
       | "root"
+      | "presets"
       | "instances"
       | "instance"
       | "mods"

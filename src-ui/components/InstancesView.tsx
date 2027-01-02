@@ -151,7 +151,7 @@ export function InstancesView({
           ? `${(res.size_bytes / (1024 * 1024)).toFixed(2)} MB`
           : `${Math.max(1, Math.round(res.size_bytes / 1024))} KB`;
       setPresetMessage({
-        text: `Preset "${inst.name}" diekspor ke Downloads: ${res.filename} (${res.mods_count} mod aktif, ${sizeKb}).`,
+        text: `Preset "${inst.name}" diekspor ke folder presets/: ${res.filename} (${res.mods_count} mod aktif, ${sizeKb}).`,
         showDownloads: true,
       });
     } catch (err) {
@@ -311,11 +311,11 @@ export function InstancesView({
             {presetMessage.showDownloads && (
               <button
                 type="button"
-                onClick={() => api.openDownloadsFolder()}
+                onClick={() => api.openFolder("presets")}
                 className="px-2.5 py-1 bg-emerald-900/70 hover:bg-emerald-800 border border-emerald-600/70 text-[11px] text-emerald-100 inline-flex items-center gap-1"
               >
                 <FolderOpen className="w-3 h-3" />
-                <span>Buka Downloads</span>
+                <span>Buka Folder presets/</span>
               </button>
             )}
             <button
@@ -645,7 +645,7 @@ export function InstancesView({
                     disabled={exportingId !== null}
                     onClick={() => handleExportPreset(inst)}
                     className="p-1.5 bg-[#26262c] hover:bg-[#32323a] border border-[#3d3d46] text-sky-300 disabled:opacity-40"
-                    title="Export preset instance (.mrpack) ke folder Downloads"
+                    title="Export preset instance (.mrpack) ke folder presets/ Pumpkin Launcher"
                   >
                     {exportingId === inst.id ? (
                       <Loader2 className="w-4 h-4 animate-spin" />
