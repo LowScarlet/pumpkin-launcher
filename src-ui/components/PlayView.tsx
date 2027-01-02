@@ -20,6 +20,7 @@ import {
   isPumpkinCraftServerAddress,
   validateOfflineUsername,
 } from "../lib/api";
+import { analyzeCrashLogs, buildDiscordCrashReport } from "../lib/crashAnalyzer";
 import {
   formatLastPlayed,
   useMcVersionPanoramas,
@@ -84,6 +85,7 @@ export function PlayView({
   onOpenExternal,
 }: PlayViewProps) {
   const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedErrorLog, setCopiedErrorLog] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [voteModalOpen, setVoteModalOpen] = useState(false);
   const [rustBinary, setRustBinary] = useState<RustBinaryStatus | null>(null);
@@ -312,6 +314,23 @@ export function PlayView({
     setTimeout(() => setCopiedCode(false), 1800);
   };
 
+  const errorDiagnosis = useMemo(
+    () => (snapshot.last_error ? analyzeCrashLogs(snapshot.logs, snapshot.last_error) : null),
+    [snapshot.logs, snapshot.last_error]
+  );
+
+  const copyErrorLogs = () => {
+    const text = buildDiscordCrashReport(
+      instance,
+      errorDiagnosis,
+      snapshot.logs,
+      snapshot.last_error
+    );
+    navigator.clipboard.writeText(text);
+    setCopiedErrorLog(true);
+    setTimeout(() => setCopiedErrorLog(false), 1800);
+  };
+
   const progressPct =
     snapshot.progress !== null ? Math.round(snapshot.progress * 100) : null;
 
@@ -434,7 +453,40 @@ export function PlayView({
             )}
 
             {snapshot.last_error && (
-              <div className="text-xs text-red-400">⚠ {snapshot.last_error}</div>
+              <div className="space-y-1.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="text-xs text-red-300 font-medium">
+                    ⚠ {errorDiagnosis?.title ?? snapshot.last_error}
+                  </div>
+                  <button
+                    type="button"
+                    data-sfx="success"
+                    onClick={copyErrorLogs}
+                    className="px-2 py-0.5 text-[10.5px] bg-[#241a1d] hover:bg-red-900/70 border border-red-600/70 text-red-100 inline-flex items-center gap-1 shrink-0"
+                    title="Salin ringkasan crash & log terakhir untuk dikirim ke Discord"
+                  >
+                    {copiedErrorLog ? (
+                      <Check className="w-3 h-3 text-emerald-300" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    <span>{copiedErrorLog ? "Disalin!" : "Salin Log"}</span>
+                  </button>
+                </div>
+                {errorDiagnosis && errorDiagnosis.summary !== snapshot.last_error && (
+                  <div className="text-[11px] text-red-200/90 leading-snug">
+                    {errorDiagnosis.summary}
+                  </div>
+                )}
+                {errorDiagnosis?.suggestion && (
+                  <div className="text-[10.5px] text-amber-200/90 leading-snug">
+                    <b>Saran:</b> {errorDiagnosis.suggestion}
+                  </div>
+                )}
+                <div className="text-[10.5px] text-red-400/90 font-mono break-all">
+                  {snapshot.last_error}
+                </div>
+              </div>
             )}
           </div>
         )}

@@ -109,6 +109,36 @@ pub struct ResolvedModDependency {
     pub download_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstalledPackFile {
+    pub filename: String,
+    pub enabled: bool,
+    pub size_bytes: u64,
+    pub is_dir: bool,
+    #[serde(default)]
+    pub icon_data_url: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportPresetResult {
+    pub path: String,
+    pub filename: String,
+    pub mods_count: usize,
+    pub files_count: usize,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportPresetResult {
+    pub config: crate::config::LauncherConfig,
+    pub instance_id: String,
+    pub instance_name: String,
+    pub imported_mods: usize,
+    pub extracted_overrides: usize,
+}
+
 #[derive(Debug, Deserialize)]
 struct MojangVersionManifest {
     versions: Vec<MojangVersionEntry>,
@@ -1651,6 +1681,789 @@ fn validate_safe_filename(filename: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+// ============================================================================
+// Resource Packs & Shader Packs Manager (Modrinth + Local Folder)
+// ============================================================================
+
+fn strip_mc_color_codes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '§' {
+            let _ = chars.next();
+            continue;
+        }
+        out.push(c);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn extract_mcmeta_description(val: &serde_json::Value) -> Option<String> {
+    fn collect_text(v: &serde_json::Value, out: &mut String) {
+        match v {
+            serde_json::Value::String(s) => out.push_str(s),
+            serde_json::Value::Object(map) => {
+                if let Some(t) = map.get("text").and_then(|x| x.as_str()) {
+                    out.push_str(t);
+                }
+                if let Some(extra) = map.get("extra") {
+                    collect_text(extra, out);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    collect_text(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let desc_val = val.pointer("/pack/description")?;
+    let mut buf = String::new();
+    collect_text(desc_val, &mut buf);
+    let cleaned = strip_mc_color_codes(&buf);
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn extract_pack_metadata(pack_path: &Path) -> (Option<String>, Option<String>) {
+    use std::io::Read;
+    if pack_path.is_dir() {
+        let icon = std::fs::read(pack_path.join("pack.png"))
+            .ok()
+            .filter(|b| !b.is_empty() && b.len() <= 256 * 1024)
+            .map(|b| format!("data:image/png;base64,{}", crate::screenshots::encode_base64(&b)));
+        let desc = std::fs::read_to_string(pack_path.join("pack.mcmeta"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| extract_mcmeta_description(&v));
+        return (icon, desc);
+    }
+
+    let Ok(file) = std::fs::File::open(pack_path) else {
+        return (None, None);
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return (None, None);
+    };
+
+    let mut icon_data_url = None;
+    if let Ok(mut img) = archive.by_name("pack.png")
+        && img.size() <= 256 * 1024
+    {
+        let mut bytes = Vec::with_capacity(img.size() as usize);
+        if img.read_to_end(&mut bytes).is_ok() && !bytes.is_empty() {
+            icon_data_url = Some(format!(
+                "data:image/png;base64,{}",
+                crate::screenshots::encode_base64(&bytes)
+            ));
+        }
+    }
+
+    let mut description = None;
+    if let Ok(meta_file) = archive.by_name("pack.mcmeta") {
+        let mut raw = String::new();
+        if meta_file.take(64 * 1024).read_to_string(&mut raw).is_ok()
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            description = extract_mcmeta_description(&val);
+        }
+    }
+
+    (icon_data_url, description)
+}
+
+/// Lists `.zip`, `.zip.disabled`, and unzipped folder packs inside `resourcepacks/` or `shaderpacks/`.
+pub fn list_installed_packs(packs_dir: &Path) -> anyhow::Result<Vec<InstalledPackFile>> {
+    if !packs_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut list = Vec::new();
+    for entry in std::fs::read_dir(packs_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            let (icon_data_url, description) = extract_pack_metadata(&path);
+            list.push(InstalledPackFile {
+                filename: name,
+                enabled: true,
+                size_bytes: 0,
+                is_dir: true,
+                icon_data_url,
+                description,
+            });
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let enabled = if lower.ends_with(".zip") {
+            true
+        } else if lower.ends_with(".zip.disabled") {
+            false
+        } else {
+            continue;
+        };
+        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let (icon_data_url, description) = extract_pack_metadata(&path);
+        list.push(InstalledPackFile {
+            filename: name,
+            enabled,
+            size_bytes,
+            is_dir: false,
+            icon_data_url,
+            description,
+        });
+    }
+    list.sort_by(|a, b| a.filename.to_lowercase().cmp(&b.filename.to_lowercase()));
+    Ok(list)
+}
+
+/// Renames a local pack between `.zip` and `.zip.disabled`.
+pub fn toggle_installed_pack(
+    packs_dir: &Path,
+    filename: &str,
+    enable: bool,
+) -> anyhow::Result<String> {
+    validate_safe_filename(filename)?;
+    let src = packs_dir.join(filename);
+    if !src.is_file() {
+        anyhow::bail!("File pack tidak ditemukan: {filename}");
+    }
+    let lower = filename.to_ascii_lowercase();
+    let new_name = if enable {
+        if lower.ends_with(".disabled") {
+            filename[..filename.len() - ".disabled".len()].to_string()
+        } else {
+            filename.to_string()
+        }
+    } else if lower.ends_with(".zip") {
+        format!("{filename}.disabled")
+    } else {
+        filename.to_string()
+    };
+
+    if new_name != filename {
+        std::fs::rename(src, packs_dir.join(&new_name))?;
+    }
+    Ok(new_name)
+}
+
+/// Deletes a local pack `.zip`, `.zip.disabled`, or unzipped pack folder.
+pub fn delete_installed_pack(packs_dir: &Path, filename: &str) -> anyhow::Result<()> {
+    validate_safe_filename(filename)?;
+    let path = packs_dir.join(filename);
+    if path.is_file() {
+        std::fs::remove_file(path)?;
+    } else if path.is_dir() {
+        std::fs::remove_dir_all(path)?;
+    }
+    Ok(())
+}
+
+/// Searches Modrinth for `resourcepack` or `shader` projects compatible with `mc_version`.
+pub async fn search_modrinth_packs(
+    query: &str,
+    mc_version: &str,
+    project_type: &str,
+    category: Option<&str>,
+    offset: u32,
+    filter_mc_version: bool,
+) -> anyhow::Result<ModrinthSearchPage> {
+    let ptype = match project_type.trim().to_ascii_lowercase().as_str() {
+        "shader" | "shaders" | "shaderpack" => "shader",
+        _ => "resourcepack",
+    };
+    let mc = mc_version.trim();
+    let mut facet_parts = vec![format!("[\"project_type:{ptype}\"]")];
+    if ptype == "shader" {
+        facet_parts.push("[\"categories:iris\"]".to_string());
+    }
+    if let Some(cat) = category.map(str::trim).filter(|c| !c.is_empty() && *c != "all") {
+        facet_parts.push(format!("[\"categories:{cat}\"]"));
+    }
+    if filter_mc_version && !mc.is_empty() {
+        facet_parts.push(format!("[\"versions:{mc}\"]"));
+    }
+    let facets = format!("[{}]", facet_parts.join(","));
+    let offset_str = offset.to_string();
+
+    let resp = http_client()?
+        .get(format!("{MODRINTH_API_BASE}/search"))
+        .query(&[
+            ("query", query.trim()),
+            ("facets", facets.as_str()),
+            ("limit", "24"),
+            ("offset", offset_str.as_str()),
+            ("index", "downloads"),
+        ])
+        .send()
+        .await?;
+
+    if !resp.status().is_success() {
+        anyhow::bail!("Modrinth pack search HTTP {}", resp.status());
+    }
+
+    let parsed: ModrinthSearchResponse = resp.json().await?;
+    let hits = parsed
+        .hits
+        .into_iter()
+        .map(|h| {
+            let category = pick_primary_category(&h.display_categories, &h.categories);
+            ModrinthSearchItem {
+                project_id: h.project_id,
+                slug: h.slug,
+                title: h.title,
+                description: h.description,
+                icon_url: h.icon_url,
+                downloads: h.downloads,
+                author: h.author,
+                category,
+            }
+        })
+        .collect();
+    Ok(ModrinthSearchPage {
+        hits,
+        total_hits: parsed.total_hits,
+    })
+}
+
+/// Downloads and installs the best matching Modrinth version for a Resource Pack or Shader Pack
+/// into `packs_dir` (validating that it is a valid `.zip` archive).
+pub async fn install_modrinth_pack(
+    packs_dir: &Path,
+    slug: &str,
+    mc_version: &str,
+    project_type: &str,
+) -> anyhow::Result<String> {
+    let clean_slug = slug.trim();
+    if clean_slug.is_empty() {
+        anyhow::bail!("Slug pack tidak valid.");
+    }
+    let client = http_client()?;
+    let url = format!("{MODRINTH_API_BASE}/project/{clean_slug}/version");
+    let mc = mc_version.trim();
+
+    let mut versions: Vec<ModrinthVersionRaw> = Vec::new();
+    if !mc.is_empty() {
+        let versions_json = format!("[\"{mc}\"]");
+        if let Ok(resp) = client
+            .get(&url)
+            .query(&[("game_versions", versions_json.as_str())])
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(list) = resp.json::<Vec<ModrinthVersionRaw>>().await
+        {
+            versions = list;
+        }
+    }
+
+    // Fallback to latest available version when exact MC tag isn't listed (very common for shaders/resource packs).
+    if versions.is_empty() {
+        let resp = client.get(&url).send().await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Modrinth versions HTTP {}", resp.status());
+        }
+        versions = resp.json().await?;
+    }
+
+    let prefer_iris = project_type.eq_ignore_ascii_case("shader");
+    let chosen = if prefer_iris {
+        versions
+            .iter()
+            .find(|v| v.loaders.iter().any(|l| l.eq_ignore_ascii_case("iris")))
+            .or_else(|| versions.first())
+    } else {
+        versions.first()
+    }
+    .ok_or_else(|| anyhow::anyhow!("Tidak ditemukan file unduhan untuk '{clean_slug}'."))?;
+
+    let file = chosen
+        .files
+        .iter()
+        .find(|f| f.primary)
+        .or_else(|| chosen.files.first())
+        .ok_or_else(|| anyhow::anyhow!("Versi '{clean_slug}' tidak memiliki file arsip."))?;
+    validate_safe_filename(&file.filename)?;
+    if file.url.trim().is_empty() {
+        anyhow::bail!("URL unduhan tidak tersedia untuk '{}'.", file.filename);
+    }
+
+    let bytes = client
+        .get(&file.url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    {
+        let cursor = std::io::Cursor::new(&bytes);
+        zip::ZipArchive::new(cursor)
+            .map_err(|_| anyhow::anyhow!("File yang diunduh bukan arsip .zip yang valid."))?;
+    }
+
+    std::fs::create_dir_all(packs_dir)?;
+    let target = packs_dir.join(&file.filename);
+    let tmp = packs_dir.join(format!("{}.tmp", file.filename));
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, &target)?;
+
+    // If a disabled copy with the same name existed, remove it so there's no duplicate.
+    let disabled_dup = packs_dir.join(format!("{}.disabled", file.filename));
+    if disabled_dup.is_file() {
+        let _ = std::fs::remove_file(disabled_dup);
+    }
+
+    Ok(file.filename.clone())
+}
+
+// ============================================================================
+// Export / Import Instance Preset (.mrpack / .zip)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PumpkinPresetManifest {
+    pub format_version: u32,
+    pub name: String,
+    pub minecraft_version: String,
+    pub loader_mode: crate::config::LoaderMode,
+    #[serde(default)]
+    pub fabric_loader_version: String,
+    #[serde(default = "default_preset_ram")]
+    pub ram_mb: u32,
+    #[serde(default)]
+    pub server_address: String,
+    #[serde(default)]
+    pub auto_join_server: bool,
+    #[serde(default)]
+    pub default_mods: Vec<crate::config::ModToggleItem>,
+    #[serde(default)]
+    pub extra_modrinth_mods: Vec<crate::config::ModToggleItem>,
+}
+
+fn default_preset_ram() -> u32 {
+    2048
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ModrinthPackIndex {
+    #[serde(rename = "formatVersion")]
+    pub format_version: u32,
+    pub game: String,
+    #[serde(rename = "versionId")]
+    pub version_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub files: Vec<ModrinthPackFile>,
+    #[serde(default)]
+    pub dependencies: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ModrinthPackFile {
+    pub path: String,
+    #[serde(default)]
+    pub hashes: HashMap<String, String>,
+    #[serde(default)]
+    pub downloads: Vec<String>,
+    #[serde(rename = "fileSize", default)]
+    pub file_size: u64,
+}
+
+fn sanitize_relative_zip_path(raw: &str) -> Option<std::path::PathBuf> {
+    let norm = raw.replace('\\', "/");
+    let mut out = std::path::PathBuf::new();
+    for part in norm.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." || part.contains(':') {
+            return None;
+        }
+        out.push(part);
+    }
+    if out.as_os_str().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn add_dir_to_zip_overrides<W: std::io::Write + std::io::Seek>(
+    zw: &mut zip::ZipWriter<W>,
+    src_dir: &Path,
+    zip_prefix: &str,
+    budget_bytes: &mut u64,
+    files_added: &mut usize,
+) -> anyhow::Result<()> {
+    use std::io::Write;
+    if !src_dir.is_dir() {
+        return Ok(());
+    }
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+
+    let mut stack = vec![(src_dir.to_path_buf(), zip_prefix.to_string())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let rel = format!("{prefix}/{name}");
+            if path.is_dir() {
+                stack.push((path, rel));
+            } else if path.is_file() {
+                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if len == 0 || len > *budget_bytes {
+                    continue;
+                }
+                if let Ok(bytes) = std::fs::read(&path) {
+                    zw.start_file(&rel, opts)?;
+                    zw.write_all(&bytes)?;
+                    *budget_bytes = budget_bytes.saturating_sub(len);
+                    *files_added += 1;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Exports a Java `InstanceProfile` into a Modrinth-compatible `.mrpack` archive inside `out_dir`,
+/// embedding both `modrinth.index.json` (for Modrinth/Prism/ATLauncher compatibility) and
+/// `pumpkin_preset.json` (for exact Pumpkin Launcher import), plus optional `config/` overrides.
+pub fn export_instance_preset_to_dir(
+    inst: &crate::config::InstanceProfile,
+    instance_dir: &Path,
+    out_dir: &Path,
+    include_configs: bool,
+) -> anyhow::Result<ExportPresetResult> {
+    use std::io::Write;
+
+    std::fs::create_dir_all(out_dir)?;
+    let safe_base: String = inst
+        .name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    let safe_base = if safe_base.is_empty() {
+        inst.id.clone()
+    } else {
+        safe_base
+    };
+    let safe_mc: String = inst
+        .minecraft_version
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+        .collect();
+    let filename = format!("{safe_base}-mc{safe_mc}.mrpack");
+    let out_path = out_dir.join(&filename);
+
+    let preset = PumpkinPresetManifest {
+        format_version: 1,
+        name: inst.name.clone(),
+        minecraft_version: inst.minecraft_version.clone(),
+        loader_mode: inst.loader_mode,
+        fabric_loader_version: inst.fabric_loader_version.clone(),
+        ram_mb: inst.ram_mb,
+        server_address: inst.server_address.clone(),
+        auto_join_server: inst.auto_join_server,
+        default_mods: inst.default_mods.clone(),
+        extra_modrinth_mods: inst.extra_modrinth_mods.clone(),
+    };
+
+    let mut deps = HashMap::new();
+    deps.insert("minecraft".to_string(), inst.minecraft_version.clone());
+    if inst.loader_mode == crate::config::LoaderMode::Fabric {
+        let fabric_ver = if inst.fabric_loader_version.trim().is_empty() {
+            "0.16.10".to_string()
+        } else {
+            inst.fabric_loader_version.clone()
+        };
+        deps.insert("fabric-loader".to_string(), fabric_ver);
+    }
+
+    let enabled_mods_count = inst
+        .default_mods
+        .iter()
+        .chain(&inst.extra_modrinth_mods)
+        .filter(|m| m.enabled)
+        .count();
+
+    let mrpack_index = ModrinthPackIndex {
+        format_version: 1,
+        game: "minecraft".to_string(),
+        version_id: "1.0.0".to_string(),
+        name: inst.name.clone(),
+        summary: format!(
+            "Exported from Pumpkin Launcher (MC {}, {:?}, {} enabled mods)",
+            inst.minecraft_version, inst.loader_mode, enabled_mods_count
+        ),
+        files: Vec::new(),
+        dependencies: deps,
+    };
+
+    let file = std::fs::File::create(&out_path)?;
+    let mut zw = zip::ZipWriter::new(file);
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+
+    let index_json = serde_json::to_vec_pretty(&mrpack_index)?;
+    zw.start_file("modrinth.index.json", opts)?;
+    zw.write_all(&index_json)?;
+
+    let preset_json = serde_json::to_vec_pretty(&preset)?;
+    zw.start_file("pumpkin_preset.json", opts)?;
+    zw.write_all(&preset_json)?;
+
+    let mut files_count = 2usize;
+    if include_configs {
+        let mut budget: u64 = 40 * 1024 * 1024; // cap overrides at 40 MB
+        add_dir_to_zip_overrides(
+            &mut zw,
+            &instance_dir.join("config"),
+            "overrides/config",
+            &mut budget,
+            &mut files_count,
+        )?;
+    }
+
+    zw.finish()?;
+    let size_bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+
+    Ok(ExportPresetResult {
+        path: out_path.to_string_lossy().into_owned(),
+        filename,
+        mods_count: enabled_mods_count,
+        files_count,
+        size_bytes,
+    })
+}
+
+/// Imports a `.mrpack` or `.zip` preset into `cfg` + `instances_root`, creating a new Java instance.
+/// Supports both native Pumpkin presets (`pumpkin_preset.json`) and standard Modrinth `.mrpack` archives.
+pub async fn import_instance_preset_bytes(
+    cfg: &mut crate::config::LauncherConfig,
+    instances_root: &Path,
+    archive_bytes: &[u8],
+    fallback_name: &str,
+) -> anyhow::Result<(String, String, usize, usize)> {
+    use std::io::Read;
+
+    let cursor = std::io::Cursor::new(archive_bytes);
+    let mut archive = zip::ZipArchive::new(cursor)
+        .map_err(|_| anyhow::anyhow!("File preset bukan arsip .mrpack / .zip yang valid."))?;
+
+    let mut pumpkin_preset: Option<PumpkinPresetManifest> = None;
+    if let Ok(mut f) = archive.by_name("pumpkin_preset.json") {
+        let mut raw = String::new();
+        if f.read_to_string(&mut raw).is_ok() {
+            pumpkin_preset = serde_json::from_str(&raw).ok();
+        }
+    }
+
+    let mut mrpack_index: Option<ModrinthPackIndex> = None;
+    if let Ok(mut f) = archive.by_name("modrinth.index.json") {
+        let mut raw = String::new();
+        if f.read_to_string(&mut raw).is_ok() {
+            mrpack_index = serde_json::from_str(&raw).ok();
+        }
+    }
+
+    if pumpkin_preset.is_none() && mrpack_index.is_none() {
+        anyhow::bail!(
+            "Arsip tidak berisi pumpkin_preset.json maupun modrinth.index.json."
+        );
+    }
+
+    let mut new_inst = crate::config::InstanceProfile::default_pumpkincraft();
+    new_inst.is_default = false;
+    new_inst.pinned = false;
+    new_inst.last_played_ms = None;
+
+    let mut imported_mods_count = 0usize;
+
+    if let Some(p) = pumpkin_preset {
+        let base_name = if p.name.trim().is_empty() {
+            fallback_name.trim().to_string()
+        } else {
+            p.name.trim().to_string()
+        };
+        new_inst.name = if base_name.is_empty() {
+            "Imported Preset".to_string()
+        } else {
+            base_name
+        };
+        if !p.minecraft_version.trim().is_empty() {
+            new_inst.minecraft_version = p.minecraft_version;
+        }
+        new_inst.loader_mode = p.loader_mode;
+        new_inst.fabric_loader_version = p.fabric_loader_version;
+        new_inst.ram_mb = p.ram_mb.clamp(1024, 32768);
+        new_inst.server_address = p.server_address;
+        new_inst.auto_join_server = p.auto_join_server;
+        new_inst.auto_register_server = !new_inst.server_address.trim().is_empty();
+        if !p.default_mods.is_empty() {
+            new_inst.default_mods = p.default_mods;
+        }
+        new_inst.extra_modrinth_mods = p.extra_modrinth_mods;
+        imported_mods_count = new_inst
+            .default_mods
+            .iter()
+            .chain(&new_inst.extra_modrinth_mods)
+            .filter(|m| m.enabled)
+            .count();
+    } else if let Some(ref idx) = mrpack_index {
+        let base_name = if idx.name.trim().is_empty() {
+            fallback_name.trim().to_string()
+        } else {
+            idx.name.trim().to_string()
+        };
+        new_inst.name = if base_name.is_empty() {
+            "Imported Modpack".to_string()
+        } else {
+            base_name
+        };
+        if let Some(mc) = idx.dependencies.get("minecraft").filter(|s| !s.trim().is_empty()) {
+            new_inst.minecraft_version = mc.clone();
+        }
+        if let Some(fl) = idx
+            .dependencies
+            .get("fabric-loader")
+            .filter(|s| !s.trim().is_empty())
+        {
+            new_inst.loader_mode = crate::config::LoaderMode::Fabric;
+            new_inst.fabric_loader_version = fl.clone();
+        } else {
+            new_inst.loader_mode = crate::config::LoaderMode::Fabric;
+            new_inst.fabric_loader_version = String::new();
+        }
+        new_inst.server_address = String::new();
+        new_inst.auto_join_server = false;
+        new_inst.auto_register_server = false;
+        new_inst.default_mods = crate::config::default_mods_catalog(false);
+        new_inst.extra_modrinth_mods = Vec::new();
+    }
+
+    let base_id = crate::config::sanitize_instance_id(&new_inst.name);
+    let mut final_id = base_id.clone();
+    let mut suffix = 2usize;
+    while cfg.instances.iter().any(|i| i.id == final_id) {
+        final_id = format!("{base_id}-{suffix}");
+        suffix += 1;
+    }
+    new_inst.id = final_id.clone();
+
+    let target_dir = instances_root.join(&final_id);
+    std::fs::create_dir_all(&target_dir)?;
+
+    // Safely extract `overrides/` and `client-overrides/`
+    let mut extracted_overrides = 0usize;
+    for i in 0..archive.len() {
+        let Ok(mut entry) = archive.by_index(i) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let raw_name = entry.name().replace('\\', "/");
+        let rel_str = if let Some(rest) = raw_name.strip_prefix("overrides/") {
+            rest
+        } else if let Some(rest) = raw_name.strip_prefix("client-overrides/") {
+            rest
+        } else {
+            continue;
+        };
+        let Some(safe_rel) = sanitize_relative_zip_path(rel_str) else {
+            continue;
+        };
+        let dest = target_dir.join(&safe_rel);
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut bytes = Vec::with_capacity(entry.size().min(32 * 1024 * 1024) as usize);
+        if entry.read_to_end(&mut bytes).is_ok() && std::fs::write(&dest, &bytes).is_ok() {
+            extracted_overrides += 1;
+        }
+    }
+
+    // Download files referenced in external Modrinth `modrinth.index.json`
+    if let Some(idx) = mrpack_index
+        && !idx.files.is_empty()
+    {
+        let client = Arc::new(http_client()?);
+        let sem = Arc::new(Semaphore::new(6));
+        let mut handles = Vec::new();
+        for f in idx.files {
+            let Some(safe_rel) = sanitize_relative_zip_path(&f.path) else {
+                continue;
+            };
+            let Some(url) = f
+                .downloads
+                .into_iter()
+                .find(|u| u.starts_with("https://"))
+            else {
+                continue;
+            };
+            let dest = target_dir.join(&safe_rel);
+            let client = Arc::clone(&client);
+            let sem = Arc::clone(&sem);
+            let is_mod = safe_rel.starts_with("mods");
+            handles.push(tokio::spawn(async move {
+                let _permit = sem.acquire().await.ok();
+                if let Ok(resp) = client.get(&url).send().await
+                    && resp.status().is_success()
+                    && let Ok(bytes) = resp.bytes().await
+                {
+                    if let Some(parent) = dest.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if std::fs::write(&dest, &bytes).is_ok() {
+                        return (true, is_mod);
+                    }
+                }
+                (false, is_mod)
+            }));
+        }
+        for h in handles {
+            if let Ok((ok, is_mod)) = h.await
+                && ok
+            {
+                if is_mod {
+                    imported_mods_count += 1;
+                } else {
+                    extracted_overrides += 1;
+                }
+            }
+        }
+    }
+
+    let final_name = new_inst.name.clone();
+    cfg.instances.push(new_inst);
+    cfg.selected_instance_id = final_id.clone();
+    cfg.normalize();
+
+    Ok((final_id, final_name, imported_mods_count, extracted_overrides))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1748,5 +2561,77 @@ mod tests {
         assert!(project_supports_loader(&forge_only, "neoforge"));
         assert!(project_supports_loader(&fabric_multi, "fabric"));
         assert!(project_supports_loader(&unknown, "fabric"));
+    }
+
+    #[test]
+    fn list_toggle_and_delete_installed_packs_roundtrip() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "pumpkin_packs_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let pack_path = dir.join("Faithful.zip");
+        let f = std::fs::File::create(&pack_path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        zw.start_file("pack.mcmeta", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(r#"{"pack":{"pack_format":34,"description":"§aClassic 32x pack"}}"#.as_bytes())
+            .unwrap();
+        zw.finish().unwrap();
+
+        let list = list_installed_packs(&dir).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].filename, "Faithful.zip");
+        assert!(list[0].enabled);
+        assert_eq!(list[0].description.as_deref(), Some("Classic 32x pack"));
+
+        let disabled = toggle_installed_pack(&dir, "Faithful.zip", false).unwrap();
+        assert_eq!(disabled, "Faithful.zip.disabled");
+        let list2 = list_installed_packs(&dir).unwrap();
+        assert!(!list2[0].enabled);
+
+        delete_installed_pack(&dir, "Faithful.zip.disabled").unwrap();
+        assert!(list_installed_packs(&dir).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn export_and_import_preset_roundtrip() {
+        let base = std::env::temp_dir().join(format!(
+            "pumpkin_preset_roundtrip_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let inst_dir = base.join("instances").join("demo");
+        let out_dir = base.join("out");
+        std::fs::create_dir_all(inst_dir.join("config")).unwrap();
+        std::fs::write(inst_dir.join("config").join("sodium.json"), b"{\"fps\":true}").unwrap();
+
+        let mut inst = crate::config::InstanceProfile::default_pumpkincraft();
+        inst.id = "demo".to_string();
+        inst.name = "My Survival Pack".to_string();
+        inst.minecraft_version = "1.21.4".to_string();
+
+        let exported = export_instance_preset_to_dir(&inst, &inst_dir, &out_dir, true).unwrap();
+        assert!(exported.filename.ends_with(".mrpack"));
+        assert!(std::path::Path::new(&exported.path).is_file());
+
+        let archive_bytes = std::fs::read(&exported.path).unwrap();
+        let mut cfg = crate::config::LauncherConfig::default();
+        let (new_id, new_name, mods_cnt, overrides_cnt) =
+            import_instance_preset_bytes(&mut cfg, &base.join("imported"), &archive_bytes, "fallback")
+                .await
+                .unwrap();
+
+        assert_eq!(new_name, "My Survival Pack");
+        assert!(mods_cnt > 0);
+        assert_eq!(overrides_cnt, 1);
+        assert!(base.join("imported").join(&new_id).join("config").join("sodium.json").is_file());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

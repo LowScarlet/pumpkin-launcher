@@ -267,6 +267,31 @@ export interface ResolvedModDependency {
   download_url?: string | null;
 }
 
+export interface InstalledPackFile {
+  filename: string;
+  enabled: boolean;
+  size_bytes: number;
+  is_dir: boolean;
+  icon_data_url?: string | null;
+  description?: string | null;
+}
+
+export interface ExportPresetResult {
+  path: string;
+  filename: string;
+  mods_count: number;
+  files_count: number;
+  size_bytes: number;
+}
+
+export interface ImportPresetResult {
+  config: LauncherConfig;
+  instance_id: string;
+  instance_name: string;
+  imported_mods: number;
+  extracted_overrides: number;
+}
+
 export interface RustReleaseOption {
   tag_name: string;
   name: string;

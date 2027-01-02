@@ -34,8 +34,9 @@ use config::{
 use horizon_mods::{HorizonInstalledSummary, HorizonModItem, HorizonModVersion};
 use lighty_launcher::prelude::{AppState, InstanceControl, Loader};
 use mods::{
-    FabricLoaderOption, InstalledModFile, ModCompatInfo, ModUpdateInfo, ModrinthSearchPage,
-    ModrinthVersionItem, ResolvedModDependency,
+    ExportPresetResult, FabricLoaderOption, ImportPresetResult, InstalledModFile,
+    InstalledPackFile, ModCompatInfo, ModUpdateInfo, ModrinthSearchPage, ModrinthVersionItem,
+    ResolvedModDependency,
 };
 use rust_edition::{RustBinaryStatus, RustReleaseOption, stop_native_process};
 use screenshots::ScreenshotGroup;
@@ -1106,6 +1107,144 @@ fn delete_installed_mod(
     mods::list_installed_mods(&dir).map_err(|e| e.to_string())
 }
 
+fn resolve_instance_packs_dir(instance_id: &str, kind: &str) -> Result<std::path::PathBuf, String> {
+    let sub = match kind {
+        "resourcepacks" | "resourcepack" => "resourcepacks",
+        "shaderpacks" | "shaderpack" | "shader" | "shaders" => "shaderpacks",
+        _ => return Err("Jenis pack tidak dikenal.".to_string()),
+    };
+    Ok(LauncherConfig::instance_dir(instance_id).join(sub))
+}
+
+#[tauri::command]
+async fn search_modrinth_packs(
+    query: String,
+    mc_version: String,
+    project_type: String,
+    category: Option<String>,
+    offset: Option<u32>,
+    filter_mc_version: Option<bool>,
+) -> Result<ModrinthSearchPage, String> {
+    mods::search_modrinth_packs(
+        &query,
+        &mc_version,
+        &project_type,
+        category.as_deref(),
+        offset.unwrap_or(0),
+        filter_mc_version.unwrap_or(true),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn install_modrinth_pack(
+    instance_id: String,
+    slug: String,
+    mc_version: String,
+    project_type: String,
+) -> Result<Vec<InstalledPackFile>, String> {
+    let dir = resolve_instance_packs_dir(&instance_id, &project_type)?;
+    mods::install_modrinth_pack(&dir, &slug, &mc_version, &project_type)
+        .await
+        .map_err(|e| e.to_string())?;
+    mods::list_installed_packs(&dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_installed_packs(
+    instance_id: String,
+    kind: String,
+) -> Result<Vec<InstalledPackFile>, String> {
+    let dir = resolve_instance_packs_dir(&instance_id, &kind)?;
+    mods::list_installed_packs(&dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn toggle_installed_pack(
+    instance_id: String,
+    kind: String,
+    filename: String,
+    enable: bool,
+) -> Result<Vec<InstalledPackFile>, String> {
+    let dir = resolve_instance_packs_dir(&instance_id, &kind)?;
+    mods::toggle_installed_pack(&dir, &filename, enable).map_err(|e| e.to_string())?;
+    mods::list_installed_packs(&dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_installed_pack(
+    instance_id: String,
+    kind: String,
+    filename: String,
+) -> Result<Vec<InstalledPackFile>, String> {
+    let dir = resolve_instance_packs_dir(&instance_id, &kind)?;
+    mods::delete_installed_pack(&dir, &filename).map_err(|e| e.to_string())?;
+    mods::list_installed_packs(&dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_instance_preset(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    instance_id: String,
+    include_configs: Option<bool>,
+) -> Result<ExportPresetResult, String> {
+    let inst = {
+        let cfg = state.config.lock().map_err(|e| e.to_string())?;
+        cfg.find_instance(&instance_id)
+            .cloned()
+            .ok_or_else(|| "Instance tidak ditemukan.".to_string())?
+    };
+    let out_dir = app
+        .path()
+        .download_dir()
+        .unwrap_or_else(|_| LauncherConfig::root_dir());
+    let inst_dir = LauncherConfig::instance_dir(&instance_id);
+    mods::export_instance_preset_to_dir(&inst, &inst_dir, &out_dir, include_configs.unwrap_or(true))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn import_instance_preset(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    filename: String,
+    base64_data: String,
+) -> Result<ImportPresetResult, String> {
+    let bytes = screenshots::decode_base64(&base64_data)
+        .map_err(|e| format!("Gagal membaca data file preset: {e}"))?;
+    let fallback_name = filename
+        .trim()
+        .trim_end_matches(".mrpack")
+        .trim_end_matches(".zip")
+        .to_string();
+
+    let mut cfg_snapshot = {
+        let guard = state.config.lock().map_err(|e| e.to_string())?;
+        guard.clone()
+    };
+    let instances_root = LauncherConfig::instances_dir();
+    let (instance_id, instance_name, imported_mods, extracted_overrides) =
+        mods::import_instance_preset_bytes(&mut cfg_snapshot, &instances_root, &bytes, &fallback_name)
+            .await
+            .map_err(|e| e.to_string())?;
+
+    cfg_snapshot.save().map_err(|e| e.to_string())?;
+    {
+        let mut guard = state.config.lock().map_err(|e| e.to_string())?;
+        *guard = cfg_snapshot.clone();
+    }
+    let _ = app.emit(EVENT_CONFIG, &cfg_snapshot);
+    Ok(ImportPresetResult {
+        config: cfg_snapshot,
+        instance_id,
+        instance_name,
+        imported_mods,
+        extracted_overrides,
+    })
+}
+
 #[tauri::command]
 async fn fetch_horizon_mod_catalog(
     query: Option<String>,
@@ -1757,6 +1896,9 @@ fn open_folder(
         "root" => LauncherConfig::root_dir(),
         "instances" => LauncherConfig::instances_dir(),
         "mods" => LauncherConfig::instance_mods_dir(&active_id),
+        "resourcepacks" => LauncherConfig::instance_dir(&active_id).join("resourcepacks"),
+        "shaderpacks" => LauncherConfig::instance_dir(&active_id).join("shaderpacks"),
+        "crash-reports" => LauncherConfig::instance_dir(&active_id).join("crash-reports"),
         "horizon-mods" => LauncherConfig::instance_horizon_mods_dir(&active_id),
         "bin" => LauncherConfig::instance_bin_dir(&active_id),
         "screenshots" => LauncherConfig::instance_screenshots_dir(&active_id),
@@ -2024,6 +2166,13 @@ pub fn run() {
             list_installed_mods,
             toggle_installed_mod,
             delete_installed_mod,
+            search_modrinth_packs,
+            install_modrinth_pack,
+            list_installed_packs,
+            toggle_installed_pack,
+            delete_installed_pack,
+            export_instance_preset,
+            import_instance_preset,
             fetch_horizon_mod_catalog,
             install_horizon_mod,
             list_installed_horizon_mods,

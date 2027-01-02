@@ -7,11 +7,14 @@ import type {
   CreateInstanceRequest,
   DiscordWidgetData,
   Edition,
+  ExportPresetResult,
   FabricLoaderOption,
   HorizonInstalledSummary,
   HorizonModItem,
   HorizonModVersion,
+  ImportPresetResult,
   InstalledModFile,
+  InstalledPackFile,
   InstanceProfile,
   LauncherConfig,
   McPanoramaItem,
@@ -171,6 +174,51 @@ export const api = {
     invoke<InstalledModFile[]>("toggle_installed_mod", { instanceId, filename, enable }),
   deleteInstalledMod: (instanceId: string, filename: string) =>
     invoke<InstalledModFile[]>("delete_installed_mod", { instanceId, filename }),
+  searchModrinthPacks: (
+    query: string,
+    mcVersion: string,
+    projectType: "resourcepack" | "shader",
+    category?: string,
+    offset?: number,
+    filterMcVersion = true
+  ) =>
+    invoke<ModrinthSearchPage>("search_modrinth_packs", {
+      query,
+      mcVersion,
+      projectType,
+      category: category ?? null,
+      offset: offset ?? 0,
+      filterMcVersion,
+    }),
+  installModrinthPack: (
+    instanceId: string,
+    slug: string,
+    mcVersion: string,
+    projectType: "resourcepack" | "shader"
+  ) =>
+    invoke<InstalledPackFile[]>("install_modrinth_pack", {
+      instanceId,
+      slug,
+      mcVersion,
+      projectType,
+    }),
+  listInstalledPacks: (instanceId: string, kind: "resourcepacks" | "shaderpacks") =>
+    invoke<InstalledPackFile[]>("list_installed_packs", { instanceId, kind }),
+  toggleInstalledPack: (
+    instanceId: string,
+    kind: "resourcepacks" | "shaderpacks",
+    filename: string,
+    enable: boolean
+  ) => invoke<InstalledPackFile[]>("toggle_installed_pack", { instanceId, kind, filename, enable }),
+  deleteInstalledPack: (
+    instanceId: string,
+    kind: "resourcepacks" | "shaderpacks",
+    filename: string
+  ) => invoke<InstalledPackFile[]>("delete_installed_pack", { instanceId, kind, filename }),
+  exportInstancePreset: (instanceId: string, includeConfigs = true) =>
+    invoke<ExportPresetResult>("export_instance_preset", { instanceId, includeConfigs }),
+  importInstancePreset: (filename: string, base64Data: string) =>
+    invoke<ImportPresetResult>("import_instance_preset", { filename, base64Data }),
   fetchHorizonModCatalog: (params?: {
     query?: string;
     kindFilter?: string;
@@ -248,6 +296,9 @@ export const api = {
       | "instances"
       | "instance"
       | "mods"
+      | "resourcepacks"
+      | "shaderpacks"
+      | "crash-reports"
       | "horizon-mods"
       | "bin"
       | "screenshots"

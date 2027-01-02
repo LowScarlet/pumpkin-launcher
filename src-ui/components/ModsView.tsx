@@ -16,6 +16,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Share2,
   Sparkles,
   Tag,
   Trash2,
@@ -38,6 +39,7 @@ import type {
   PendingModDependency,
   ResolvedModDependency,
 } from "../types";
+import { PacksManagerPanel } from "./PacksManagerPanel";
 
 interface ModsViewProps {
   config: LauncherConfig;
@@ -51,9 +53,10 @@ interface ModsViewProps {
   onLaunchInstance?: (id: string) => void;
 }
 
-type ModsSubTab = "recommended" | "browse" | "installed";
+type ModsSubTab = "recommended" | "browse" | "installed" | "resourcepacks" | "shaderpacks";
 type ReleaseChannelFilter = "all" | "release" | "beta" | "alpha";
 type LayoutMode = "compact" | "detail";
+type TrackedStatusFilter = "all" | "enabled" | "disabled" | "updatable";
 
 const MODRINTH_CATEGORIES = [
   { id: "all", label: "Semua" },
@@ -301,10 +304,82 @@ export function ModsView({
   const [checkingDownloads, setCheckingDownloads] = useState(false);
   const isScanningDownloadsRef = useRef(false);
 
+  const [trackedQuery, setTrackedQuery] = useState("");
+  const [trackedStatus, setTrackedStatus] = useState<TrackedStatusFilter>("all");
+  const [trackedCategory, setTrackedCategory] = useState<string>("all");
+  const [installedQuery, setInstalledQuery] = useState("");
+  const [installedStatus, setInstalledStatus] = useState<"all" | "enabled" | "disabled">("all");
+  const [exportingPreset, setExportingPreset] = useState(false);
+
   const allTrackedMods = useMemo(
     () => [...instance.default_mods, ...instance.extra_modrinth_mods],
     [instance.default_mods, instance.extra_modrinth_mods]
   );
+
+  const availableCategories = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of allTrackedMods) {
+      if (m.category && m.category.trim()) set.add(m.category.trim());
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [allTrackedMods]);
+
+  const matchesTrackedFilter = (m: ModToggleItem): boolean => {
+    if (trackedStatus === "enabled" && !m.enabled) return false;
+    if (trackedStatus === "disabled" && m.enabled) return false;
+    if (trackedStatus === "updatable" && !updateMap[m.slug]?.has_update) return false;
+    if (trackedCategory !== "all" && m.category !== trackedCategory) return false;
+    const q = trackedQuery.trim().toLowerCase();
+    if (q) {
+      const hay = `${m.name} ${m.slug} ${m.category} ${m.description ?? ""}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  };
+
+  const filteredDefaultMods = useMemo(
+    () => instance.default_mods.filter(matchesTrackedFilter),
+    [instance.default_mods, trackedQuery, trackedStatus, trackedCategory, updateMap]
+  );
+
+  const filteredExtraMods = useMemo(
+    () => instance.extra_modrinth_mods.filter(matchesTrackedFilter),
+    [instance.extra_modrinth_mods, trackedQuery, trackedStatus, trackedCategory, updateMap]
+  );
+
+  const filteredInstalledFiles = useMemo(() => {
+    const q = installedQuery.trim().toLowerCase();
+    return installedFiles.filter((file) => {
+      if (installedStatus === "enabled" && !file.enabled) return false;
+      if (installedStatus === "disabled" && file.enabled) return false;
+      if (q) {
+        const tracked = findTrackedModForFile(file, allTrackedMods);
+        const hay = `${file.filename} ${file.mod_id ?? ""} ${tracked?.name ?? ""} ${
+          tracked?.category ?? ""
+        }`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [installedFiles, installedQuery, installedStatus, allTrackedMods]);
+
+  const hasTrackedFilterActive =
+    trackedQuery.trim().length > 0 || trackedStatus !== "all" || trackedCategory !== "all";
+
+  const handleExportPreset = async () => {
+    setExportingPreset(true);
+    setUpdateStatusMsg(null);
+    try {
+      const res = await api.exportInstancePreset(instance.id, true);
+      setUpdateStatusMsg(
+        `Preset diekspor ke Downloads: ${res.filename} (${res.mods_count} mod aktif, ${formatBytes(res.size_bytes)})`
+      );
+    } catch (err) {
+      setUpdateStatusMsg(`Gagal export preset: ${String(err)}`);
+    } finally {
+      setExportingPreset(false);
+    }
+  };
 
   const hasManualPendingDeps = useMemo(
     () =>
@@ -1140,6 +1215,16 @@ export function ModsView({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            disabled={exportingPreset}
+            onClick={handleExportPreset}
+            title="Export instance & daftar mod sebagai file .mrpack ke folder Downloads"
+            className="px-3 py-1.5 text-xs bg-[#26262c] hover:bg-[#32323a] border border-[#3f3f48] text-stone-100 inline-flex items-center gap-1.5 disabled:opacity-40"
+          >
+            <Share2 className="w-3.5 h-3.5 text-sky-400" />
+            <span>{exportingPreset ? "Mengekspor..." : "Export Preset"}</span>
+          </button>
+          <button
+            type="button"
             onClick={() => api.openFolder("mods", instance.id)}
             className="px-3 py-1.5 text-xs bg-[#26262c] hover:bg-[#32323a] border border-[#3f3f48] text-stone-100 inline-flex items-center gap-1.5"
           >
@@ -1267,8 +1352,8 @@ export function ModsView({
       )}
 
       {/* ATLauncher-style Sub-Tabs */}
-      <div className="flex items-center justify-between border-b border-[#323238]">
-        <div className="flex items-center gap-1">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#323238]">
+        <div className="flex flex-wrap items-center gap-1">
           {(
             [
               [
@@ -1277,6 +1362,8 @@ export function ModsView({
               ],
               ["browse", "Cari Modrinth"],
               ["installed", `File di mods/ (${installedFiles.length})`],
+              ["resourcepacks", "Resource Packs"],
+              ["shaderpacks", "Shader Packs"],
             ] as const
           ).map(([id, label]) => {
             const disabled = id === "browse" && !isOnline;
@@ -1287,7 +1374,7 @@ export function ModsView({
                 disabled={disabled}
                 title={disabled ? "Butuh internet untuk mencari mod di Modrinth" : undefined}
                 onClick={() => setSubTab(id)}
-                className={`px-4 py-2 text-xs border-b-2 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                className={`px-3.5 py-2 text-xs border-b-2 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                   subTab === id
                     ? "border-[#46a832] text-white bg-[#222226]"
                     : "border-transparent text-stone-400 hover:text-stone-200"
@@ -1396,89 +1483,186 @@ export function ModsView({
 
       {/* Sub-Tab 1: Default Recommended Mods + User Added Modrinth Mods */}
       {subTab === "recommended" && (
-        <div className="space-y-5">
-          <div
-            className={
-              recommendedLayout === "compact"
-                ? "grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5"
-                : "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3"
-            }
-          >
-            {instance.default_mods.map((modItem) => {
-              const compat = compatMap[modItem.slug];
-              const upd = updateMap[modItem.slug];
-              const localFile = findInstalledJarForMod(installedFiles, modItem, compat);
-              return (
-                <TrackedModCard
-                  key={modItem.slug}
-                  modItem={modItem}
-                  variant="default"
-                  layout={recommendedLayout}
-                  mcVersion={instance.minecraft_version}
-                  iconUrl={resolveModIcon(modItem, localFile)}
-                  compat={compat}
-                  compatLoading={compatLoading}
-                  installedFile={localFile}
-                  updateInfo={upd}
-                  updating={updatingTarget === modItem.slug}
-                  rollingBack={rollingBackTarget === modItem.slug}
-                  actionBusy={updatingTarget !== null || rollingBackTarget !== null}
-                  isOnline={isOnline}
-                  onToggle={() => toggleDefaultMod(modItem.slug)}
-                  onChangeVersion={() => openChangeVersionModal("default", modItem)}
-                  onUpdate={() => applyModUpdates([modItem.slug])}
-                  onRollback={() => rollbackMods([modItem.slug])}
-                  onOpenDeps={() => openDependencyModalForMod(modItem)}
-                />
-              );
-            })}
+        <div className="space-y-4">
+          {/* Search & Filter Toolbar for Installed/Tracked Mods */}
+          <div className="mc-card p-3 flex flex-wrap items-center gap-2 text-xs">
+            <div className="flex-1 min-w-[200px] flex items-center gap-2 bg-[#141418] border border-[#34343e] px-2.5 py-1.5">
+              <Search className="w-3.5 h-3.5 text-stone-400 shrink-0" />
+              <input
+                type="text"
+                value={trackedQuery}
+                onChange={(e) => setTrackedQuery(e.target.value)}
+                placeholder={`Cari di ${allTrackedMods.length} mod terpasang (nama, slug, kategori)...`}
+                className="bg-transparent text-xs text-white w-full outline-none"
+              />
+              {trackedQuery && (
+                <button
+                  type="button"
+                  onClick={() => setTrackedQuery("")}
+                  className="text-stone-400 hover:text-white"
+                  title="Hapus pencarian"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="inline-flex border border-[#34343e] bg-[#141418] text-[11px] shrink-0">
+              {(
+                [
+                  ["all", "Semua"],
+                  ["enabled", "Aktif"],
+                  ["disabled", "Nonaktif"],
+                  [
+                    "updatable",
+                    `Update${
+                      Object.values(updateMap).filter((u) => u.has_update).length > 0
+                        ? ` (${Object.values(updateMap).filter((u) => u.has_update).length})`
+                        : ""
+                    }`,
+                  ],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setTrackedStatus(id)}
+                  className={`px-2.5 py-1.5 transition-colors ${
+                    trackedStatus === id
+                      ? "bg-[#3a8626] text-white"
+                      : "text-stone-400 hover:text-white"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <select
+              value={trackedCategory}
+              onChange={(e) => setTrackedCategory(e.target.value)}
+              className="bg-[#141418] border border-[#34343e] px-2.5 py-1.5 text-xs text-stone-200 outline-none focus:border-[#46a832]"
+            >
+              <option value="all">Semua Kategori</option>
+              {availableCategories.map((cat) => (
+                <option key={cat} value={cat}>
+                  {cat}
+                </option>
+              ))}
+            </select>
+
+            {hasTrackedFilterActive && (
+              <div className="flex items-center gap-2 text-[11px] text-stone-400">
+                <span>
+                  {filteredDefaultMods.length + filteredExtraMods.length}/{allTrackedMods.length}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTrackedQuery("");
+                    setTrackedStatus("all");
+                    setTrackedCategory("all");
+                  }}
+                  className="text-orange-300 hover:text-orange-200 underline"
+                >
+                  Reset
+                </button>
+              </div>
+            )}
           </div>
 
-          {instance.extra_modrinth_mods.length > 0 && (
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-orange-400 tracking-wider">
-                  MOD TAMBAHAN UNTUK {instance.name.toUpperCase()} (
-                  {instance.extra_modrinth_mods.length})
-                </span>
-              </div>
-              <div
-                className={
-                  recommendedLayout === "compact"
-                    ? "grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5"
-                    : "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3"
-                }
-              >
-                {instance.extra_modrinth_mods.map((modItem) => {
-                  const compat = compatMap[modItem.slug];
-                  const upd = updateMap[modItem.slug];
-                  const localFile = findInstalledJarForMod(installedFiles, modItem, compat);
-                  return (
-                    <TrackedModCard
-                      key={modItem.slug}
-                      modItem={modItem}
-                      variant="extra"
-                      layout={recommendedLayout}
-                      mcVersion={instance.minecraft_version}
-                      iconUrl={resolveModIcon(modItem, localFile)}
-                      compat={compat}
-                      compatLoading={compatLoading}
-                      installedFile={localFile}
-                      updateInfo={upd}
-                      updating={updatingTarget === modItem.slug}
-                      rollingBack={rollingBackTarget === modItem.slug}
-                      actionBusy={updatingTarget !== null || rollingBackTarget !== null}
-                      isOnline={isOnline}
-                      onToggle={() => toggleExtraMod(modItem.slug)}
-                      onChangeVersion={() => openChangeVersionModal("extra", modItem)}
-                      onUpdate={() => applyModUpdates([modItem.slug])}
-                      onRollback={() => rollbackMods([modItem.slug])}
-                      onOpenDeps={() => openDependencyModalForMod(modItem)}
-                      onRemove={() => removeExtraMod(modItem.slug)}
-                    />
-                  );
-                })}
-              </div>
+          {filteredDefaultMods.length === 0 && filteredExtraMods.length === 0 ? (
+            <div className="mc-card p-6 text-center text-xs text-stone-400">
+              Tidak ada mod yang cocok dengan filter saat ini.
+            </div>
+          ) : (
+            <div className="space-y-5">
+              {filteredDefaultMods.length > 0 && (
+                <div
+                  className={
+                    recommendedLayout === "compact"
+                      ? "grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5"
+                      : "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3"
+                  }
+                >
+                  {filteredDefaultMods.map((modItem) => {
+                    const compat = compatMap[modItem.slug];
+                    const upd = updateMap[modItem.slug];
+                    const localFile = findInstalledJarForMod(installedFiles, modItem, compat);
+                    return (
+                      <TrackedModCard
+                        key={modItem.slug}
+                        modItem={modItem}
+                        variant="default"
+                        layout={recommendedLayout}
+                        mcVersion={instance.minecraft_version}
+                        iconUrl={resolveModIcon(modItem, localFile)}
+                        compat={compat}
+                        compatLoading={compatLoading}
+                        installedFile={localFile}
+                        updateInfo={upd}
+                        updating={updatingTarget === modItem.slug}
+                        rollingBack={rollingBackTarget === modItem.slug}
+                        actionBusy={updatingTarget !== null || rollingBackTarget !== null}
+                        isOnline={isOnline}
+                        onToggle={() => toggleDefaultMod(modItem.slug)}
+                        onChangeVersion={() => openChangeVersionModal("default", modItem)}
+                        onUpdate={() => applyModUpdates([modItem.slug])}
+                        onRollback={() => rollbackMods([modItem.slug])}
+                        onOpenDeps={() => openDependencyModalForMod(modItem)}
+                      />
+                    );
+                  })}
+                </div>
+              )}
+
+              {filteredExtraMods.length > 0 && (
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-orange-400 tracking-wider">
+                      MOD TAMBAHAN UNTUK {instance.name.toUpperCase()} ({filteredExtraMods.length}
+                      {hasTrackedFilterActive ? `/${instance.extra_modrinth_mods.length}` : ""})
+                    </span>
+                  </div>
+                  <div
+                    className={
+                      recommendedLayout === "compact"
+                        ? "grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5"
+                        : "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3"
+                    }
+                  >
+                    {filteredExtraMods.map((modItem) => {
+                      const compat = compatMap[modItem.slug];
+                      const upd = updateMap[modItem.slug];
+                      const localFile = findInstalledJarForMod(installedFiles, modItem, compat);
+                      return (
+                        <TrackedModCard
+                          key={modItem.slug}
+                          modItem={modItem}
+                          variant="extra"
+                          layout={recommendedLayout}
+                          mcVersion={instance.minecraft_version}
+                          iconUrl={resolveModIcon(modItem, localFile)}
+                          compat={compat}
+                          compatLoading={compatLoading}
+                          installedFile={localFile}
+                          updateInfo={upd}
+                          updating={updatingTarget === modItem.slug}
+                          rollingBack={rollingBackTarget === modItem.slug}
+                          actionBusy={updatingTarget !== null || rollingBackTarget !== null}
+                          isOnline={isOnline}
+                          onToggle={() => toggleExtraMod(modItem.slug)}
+                          onChangeVersion={() => openChangeVersionModal("extra", modItem)}
+                          onUpdate={() => applyModUpdates([modItem.slug])}
+                          onRollback={() => rollbackMods([modItem.slug])}
+                          onOpenDeps={() => openDependencyModalForMod(modItem)}
+                          onRemove={() => removeExtraMod(modItem.slug)}
+                        />
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1790,15 +1974,65 @@ export function ModsView({
             </div>
           </div>
 
+          {installedFiles.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <div className="flex-1 min-w-[200px] flex items-center gap-2 bg-[#141418] border border-[#34343e] px-2.5 py-1.5">
+                <Search className="w-3.5 h-3.5 text-stone-400 shrink-0" />
+                <input
+                  type="text"
+                  value={installedQuery}
+                  onChange={(e) => setInstalledQuery(e.target.value)}
+                  placeholder="Cari nama file .jar atau nama mod..."
+                  className="bg-transparent text-xs text-white w-full outline-none"
+                />
+                {installedQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setInstalledQuery("")}
+                    className="text-stone-400 hover:text-white"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+              <div className="inline-flex border border-[#34343e] bg-[#141418] text-[11px]">
+                {(
+                  [
+                    ["all", `Semua (${installedFiles.length})`],
+                    ["enabled", `Aktif (${installedFiles.filter((f) => f.enabled).length})`],
+                    ["disabled", `Nonaktif (${installedFiles.filter((f) => !f.enabled).length})`],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setInstalledStatus(id)}
+                    className={`px-2.5 py-1.5 transition-colors ${
+                      installedStatus === id
+                        ? "bg-[#3a8626] text-white"
+                        : "text-stone-400 hover:text-white"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {installedFiles.length === 0 ? (
             <div className="text-xs text-stone-400 py-6 text-center">
               Belum ada file mod di <code>instances/{instance.id}/mods/</code>. Klik <b>PLAY</b>{" "}
               pada instance ini dengan mode <b>{instance.loader_mode}</b> untuk mengunduh mod aktif
               otomatis.
             </div>
+          ) : filteredInstalledFiles.length === 0 ? (
+            <div className="text-xs text-stone-400 py-6 text-center">
+              Tidak ada file .jar yang cocok dengan filter saat ini.
+            </div>
           ) : installedLayout === "compact" ? (
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5">
-              {installedFiles.map((file) => {
+              {filteredInstalledFiles.map((file) => {
                 const tracked = findTrackedModForFile(file, allTrackedMods);
                 return (
                   <div
@@ -1882,7 +2116,7 @@ export function ModsView({
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-              {installedFiles.map((file) => {
+              {filteredInstalledFiles.map((file) => {
                 const tracked = findTrackedModForFile(file, allTrackedMods);
                 return (
                   <div
@@ -1981,6 +2215,33 @@ export function ModsView({
             </div>
           )}
         </div>
+      )}
+
+      {/* Sub-Tab 4: Resource Packs Manager */}
+      {subTab === "resourcepacks" && (
+        <PacksManagerPanel kind="resourcepacks" instance={instance} isOnline={isOnline} />
+      )}
+
+      {/* Sub-Tab 5: Shader Packs Manager */}
+      {subTab === "shaderpacks" && (
+        <PacksManagerPanel
+          kind="shaderpacks"
+          instance={instance}
+          isOnline={isOnline}
+          irisEnabled={Boolean(
+            allTrackedMods.find((m) => m.slug === "iris" && m.enabled)
+          )}
+          onEnableIris={() => {
+            const hasIrisDefault = instance.default_mods.some((m) => m.slug === "iris");
+            if (hasIrisDefault) {
+              onUpdateInstance(instance.id, {
+                default_mods: instance.default_mods.map((m) =>
+                  m.slug === "iris" ? { ...m, enabled: true } : m
+                ),
+              });
+            }
+          }}
+        />
       )}
 
       {/* Shared Modrinth Version Picker Modal */}
