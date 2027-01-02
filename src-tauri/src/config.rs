@@ -227,6 +227,8 @@ pub struct ModToggleItem {
     pub previous_filename: Option<String>,
     #[serde(default)]
     pub pending_dependencies: Vec<PendingModDependency>,
+    #[serde(default)]
+    pub waiting_for_mc_version: Option<String>,
 }
 
 /// Curated ATLauncher-style default Fabric mods (performance + essential utilities).
@@ -245,6 +247,7 @@ pub fn default_mods_catalog(enable_defaults: bool) -> Vec<ModToggleItem> {
         previous_version_number: None,
         previous_filename: None,
         pending_dependencies: Vec::new(),
+        waiting_for_mc_version: None,
     };
     vec![
         mk(

@@ -44,6 +44,7 @@ export interface ModToggleItem {
   previous_version_number?: string | null;
   previous_filename?: string | null;
   pending_dependencies?: PendingModDependency[];
+  waiting_for_mc_version?: string | null;
 }
 
 export interface InstanceProfile {

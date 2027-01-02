@@ -7,6 +7,7 @@ import {
   FileWarning,
   Loader2,
   ShieldCheck,
+  Sparkles,
   Trash2,
   X,
   XCircle,
@@ -196,6 +197,7 @@ export function ModAuditModal({
   const [showReadyList, setShowReadyList] = useState(false);
 
   // Selected actions
+  const [reenableReleasedSlugs, setReenableReleasedSlugs] = useState<Record<string, boolean>>({});
   const [deleteDupFiles, setDeleteDupFiles] = useState<Record<string, boolean>>({});
   const [disableIncompatSlugs, setDisableIncompatSlugs] = useState<Record<string, boolean>>({});
   const [disableStaleFiles, setDisableStaleFiles] = useState<Record<string, boolean>>({});
@@ -209,6 +211,14 @@ export function ModAuditModal({
   const enabledTrackedMods = useMemo(
     () => allTrackedMods.filter((m) => m.enabled),
     [allTrackedMods]
+  );
+
+  const waitingDisabledMods = useMemo(
+    () =>
+      allTrackedMods.filter(
+        (m) => !m.enabled && m.waiting_for_mc_version === instance.minecraft_version
+      ),
+    [allTrackedMods, instance.minecraft_version]
   );
 
   useEffect(() => {
@@ -226,7 +236,9 @@ export function ModAuditModal({
 
     const runAudit = async () => {
       try {
-        const slugs = Array.from(new Set(enabledTrackedMods.map((m) => m.slug)));
+        const slugs = Array.from(
+          new Set([...enabledTrackedMods, ...waitingDisabledMods].map((m) => m.slug))
+        );
         const [filesRes, compatRes, updatesRes] = await Promise.all([
           api.listInstalledMods(instance.id),
           isOnline && slugs.length > 0
@@ -248,6 +260,15 @@ export function ModAuditModal({
         setInstalledFiles(filesRes);
         setCompatMap(cMap);
         setUpdateMap(uMap);
+
+        // Pre-check waiting mods that have now released for this MC version!
+        const initReenable: Record<string, boolean> = {};
+        for (const m of waitingDisabledMods) {
+          if (cMap[m.slug]?.compatible) {
+            initReenable[m.slug] = true;
+          }
+        }
+        setReenableReleasedSlugs(initReenable);
 
         // Pre-check all detected duplicates for safe cleanup
         const dups = detectDuplicateModJars(
@@ -369,6 +390,11 @@ export function ModAuditModal({
     compatMap,
   ]);
 
+  const newlyReleasedMods = useMemo(
+    () => waitingDisabledMods.filter((m) => compatMap[m.slug]?.compatible),
+    [waitingDisabledMods, compatMap]
+  );
+
   const updatableMods = useMemo(
     () => enabledTrackedMods.filter((m) => updateMap[m.slug]?.has_update),
     [enabledTrackedMods, updateMap]
@@ -382,12 +408,17 @@ export function ModAuditModal({
     [enabledTrackedMods, compatMap, updateMap]
   );
 
+  const selectedReenableCount = newlyReleasedMods.filter((m) => reenableReleasedSlugs[m.slug]).length;
   const selectedDupCount = Object.values(deleteDupFiles).filter(Boolean).length;
   const selectedIncompatCount = incompatibleMods.filter((m) => disableIncompatSlugs[m.slug]).length;
   const selectedStaleCount = staleLocalJars.filter((s) => disableStaleFiles[s.file.filename]).length;
   const selectedUpdateCount = updatableMods.filter((m) => updateSlugs[m.slug]).length;
   const totalSelectedActions =
-    selectedDupCount + selectedIncompatCount + selectedStaleCount + selectedUpdateCount;
+    selectedReenableCount +
+    selectedDupCount +
+    selectedIncompatCount +
+    selectedStaleCount +
+    selectedUpdateCount;
 
   const handleApplyAll = async () => {
     if (applying) return;
@@ -405,18 +436,65 @@ export function ModAuditModal({
         actionsSummary.push(`${dupFilenames.length} file duplikat dihapus`);
       }
 
-      // 2. Disable selected incompatible tracked mods in config AND rename their local .jar to .disabled
+      // 2. Apply config changes for both newly released mods (re-enable) and incompatible mods (disable + watch)
+      const slugsToReenable = new Set(
+        newlyReleasedMods.filter((m) => reenableReleasedSlugs[m.slug]).map((m) => m.slug)
+      );
       const slugsToDisable = new Set(
         incompatibleMods.filter((m) => disableIncompatSlugs[m.slug]).map((m) => m.slug)
       );
-      if (slugsToDisable.size > 0) {
-        const patch = (m: ModToggleItem): ModToggleItem =>
-          slugsToDisable.has(m.slug) ? { ...m, enabled: false } : m;
+
+      if (slugsToReenable.size > 0) {
+        // Remove stale old .jar/.jar.disabled files for mods being re-enabled so fresh MC version downloads cleanly
+        const oldDisabledForReenable: string[] = [];
+        for (const f of installedFiles) {
+          const matchesReenable = newlyReleasedMods.some(
+            (m) => slugsToReenable.has(m.slug) && fileMatchesMod(f, m, compatMap[m.slug])
+          );
+          if (matchesReenable) {
+            const targetFilename = newlyReleasedMods
+              .map((m) => compatMap[m.slug]?.filename)
+              .find((fn) => fn && fn.toLowerCase() === f.filename.toLowerCase());
+            if (!targetFilename) {
+              oldDisabledForReenable.push(f.filename);
+            }
+          }
+        }
+        if (oldDisabledForReenable.length > 0) {
+          await api.cleanupModFiles(instance.id, oldDisabledForReenable, null).catch(() => {});
+        }
+        actionsSummary.push(`${slugsToReenable.size} mod baru rilis diaktifkan kembali`);
+      }
+
+      if (slugsToReenable.size > 0 || slugsToDisable.size > 0) {
+        const patch = (m: ModToggleItem): ModToggleItem => {
+          if (slugsToReenable.has(m.slug)) {
+            const info = compatMap[m.slug];
+            return {
+              ...m,
+              enabled: true,
+              waiting_for_mc_version: null,
+              version_id: null,
+              version_number: info?.version_number ?? null,
+              filename: info?.filename ?? null,
+            };
+          }
+          if (slugsToDisable.has(m.slug)) {
+            return {
+              ...m,
+              enabled: false,
+              waiting_for_mc_version: instance.minecraft_version,
+            };
+          }
+          return m;
+        };
         onUpdateInstance(instance.id, {
           default_mods: instance.default_mods.map(patch),
           extra_modrinth_mods: instance.extra_modrinth_mods.map(patch),
         });
+      }
 
+      if (slugsToDisable.size > 0) {
         for (const f of installedFiles) {
           if (!f.enabled || dupFilenames.includes(f.filename)) continue;
           const matchesDisabled = incompatibleMods.some(
@@ -426,7 +504,9 @@ export function ModAuditModal({
             await api.toggleInstalledMod(instance.id, f.filename, false).catch(() => {});
           }
         }
-        actionsSummary.push(`${slugsToDisable.size} mod belum rilis dinonaktifkan sementara`);
+        actionsSummary.push(
+          `${slugsToDisable.size} mod belum rilis dinonaktifkan sementara (dipantau otomatis)`
+        );
       }
 
       // 3. Disable selected stale local .jar files
@@ -534,7 +614,8 @@ export function ModAuditModal({
                 </div>
               </div>
 
-              {duplicateFilenameSet.size === 0 &&
+              {newlyReleasedMods.length === 0 &&
+                duplicateFilenameSet.size === 0 &&
                 incompatibleMods.length === 0 &&
                 staleLocalJars.length === 0 &&
                 updatableMods.length === 0 && (
@@ -549,6 +630,53 @@ export function ModAuditModal({
                     </div>
                   </div>
                 )}
+
+              {/* Section 0: Waiting Mods That Have Now Released! */}
+              {newlyReleasedMods.length > 0 && (
+                <div className="space-y-2">
+                  <div className="text-emerald-300 font-medium flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>
+                      Kabar Baik! {newlyReleasedMods.length} Mod yang Ditunggu Kini Sudah Rilis di
+                      MC {instance.minecraft_version}
+                    </span>
+                  </div>
+                  <div className="bg-[#121e15] border border-emerald-500/70 divide-y divide-[#1d3022] max-h-48 overflow-y-auto">
+                    {newlyReleasedMods.map((modItem) => {
+                      const info = compatMap[modItem.slug];
+                      return (
+                        <label
+                          key={modItem.slug}
+                          className="px-3 py-2 flex items-center justify-between gap-2.5 cursor-pointer hover:bg-[#18291c]"
+                        >
+                          <div className="flex items-start gap-2.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(reenableReleasedSlugs[modItem.slug])}
+                              onChange={(e) =>
+                                setReenableReleasedSlugs((prev) => ({
+                                  ...prev,
+                                  [modItem.slug]: e.target.checked,
+                                }))
+                              }
+                              className="accent-emerald-500 mt-0.5 shrink-0"
+                            />
+                            <div className="min-w-0">
+                              <div className="text-white font-medium truncate">{modItem.name}</div>
+                              <div className="text-[10px] text-emerald-300 font-mono truncate">
+                                Versi baru tersedia: {info?.version_number ?? "Terbaru"}
+                              </div>
+                            </div>
+                          </div>
+                          <span className="text-[10px] px-1.5 py-0.5 bg-emerald-950 border border-emerald-600/70 text-emerald-200 shrink-0">
+                            Aktifkan Kembali
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* Section 1: Duplicate .jar files */}
               {duplicateGroups.length > 0 && (

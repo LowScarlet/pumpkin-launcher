@@ -339,6 +339,54 @@ export function ModsView({
     [allTrackedMods, compatMap]
   );
 
+  const newlyReleasedWaitingMods = useMemo(
+    () =>
+      allTrackedMods.filter(
+        (m) =>
+          !m.enabled &&
+          m.waiting_for_mc_version === instance.minecraft_version &&
+          Boolean(compatMap[m.slug]?.compatible)
+      ),
+    [allTrackedMods, compatMap, instance.minecraft_version]
+  );
+
+  const handleReenableReleasedMods = async (slugs: string[]) => {
+    if (slugs.length === 0) return;
+    const targetSet = new Set(slugs);
+    const staleOldFiles: string[] = [];
+    for (const m of allTrackedMods) {
+      if (!targetSet.has(m.slug)) continue;
+      const localFile = findInstalledJarForMod(installedFiles, m, compatMap[m.slug]);
+      const targetFilename = compatMap[m.slug]?.filename;
+      if (localFile && (!targetFilename || localFile.filename.toLowerCase() !== targetFilename.toLowerCase())) {
+        staleOldFiles.push(localFile.filename);
+      }
+    }
+    if (staleOldFiles.length > 0) {
+      await api.cleanupModFiles(instance.id, staleOldFiles, null).catch(() => {});
+    }
+    const patch = (m: ModToggleItem): ModToggleItem => {
+      if (!targetSet.has(m.slug)) return m;
+      const info = compatMap[m.slug];
+      return {
+        ...m,
+        enabled: true,
+        waiting_for_mc_version: null,
+        version_id: null,
+        version_number: info?.version_number ?? null,
+        filename: info?.filename ?? null,
+      };
+    };
+    onUpdateInstance(instance.id, {
+      default_mods: instance.default_mods.map(patch),
+      extra_modrinth_mods: instance.extra_modrinth_mods.map(patch),
+    });
+    await refreshInstalled();
+    setUpdateStatusMsg(
+      `${slugs.length} mod yang sebelumnya menunggu rilis kini diaktifkan kembali untuk MC ${instance.minecraft_version} (akan diunduh otomatis saat PLAY).`
+    );
+  };
+
   const availableCategories = useMemo(() => {
     const set = new Set<string>();
     for (const m of allTrackedMods) {
@@ -992,9 +1040,20 @@ export function ModsView({
   };
 
   const toggleDefaultMod = (slug: string) => {
-    const updated = instance.default_mods.map((m) =>
-      m.slug === slug ? { ...m, enabled: !m.enabled } : m
-    );
+    const c = compatMap[slug];
+    const updated = instance.default_mods.map((m) => {
+      if (m.slug !== slug) return m;
+      const nextEnabled = !m.enabled;
+      return {
+        ...m,
+        enabled: nextEnabled,
+        waiting_for_mc_version: nextEnabled
+          ? null
+          : c && !c.compatible
+          ? instance.minecraft_version
+          : m.waiting_for_mc_version ?? null,
+      };
+    });
     onUpdateInstance(instance.id, { default_mods: updated });
   };
 
@@ -1081,9 +1140,20 @@ export function ModsView({
   };
 
   const toggleExtraMod = (slug: string) => {
-    const updated = instance.extra_modrinth_mods.map((m) =>
-      m.slug === slug ? { ...m, enabled: !m.enabled } : m
-    );
+    const c = compatMap[slug];
+    const updated = instance.extra_modrinth_mods.map((m) => {
+      if (m.slug !== slug) return m;
+      const nextEnabled = !m.enabled;
+      return {
+        ...m,
+        enabled: nextEnabled,
+        waiting_for_mc_version: nextEnabled
+          ? null
+          : c && !c.compatible
+          ? instance.minecraft_version
+          : m.waiting_for_mc_version ?? null,
+      };
+    });
     onUpdateInstance(instance.id, { extra_modrinth_mods: updated });
   };
 
@@ -1391,6 +1461,32 @@ export function ModsView({
         <div className="bg-amber-950/60 border border-amber-700/70 px-4 py-2.5 text-xs text-amber-200">
           ⚠ {fabricError} Ubah versi Minecraft instance ini di tab <b>Instances</b> atau beralih ke{" "}
           <b>Vanilla</b>.
+        </div>
+      )}
+
+      {instance.loader_mode === "Fabric" && newlyReleasedWaitingMods.length > 0 && (
+        <div className="bg-emerald-950/70 border border-emerald-500/75 px-4 py-2.5 text-xs text-emerald-100 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <Sparkles className="w-4 h-4 text-emerald-400 shrink-0" />
+            <span>
+              <b>Kabar Baik!</b>{" "}
+              <b>
+                {newlyReleasedWaitingMods.map((m) => m.name).slice(0, 4).join(", ")}
+                {newlyReleasedWaitingMods.length > 4
+                  ? ` +${newlyReleasedWaitingMods.length - 4} lainnya`
+                  : ""}
+              </b>{" "}
+              yang sebelumnya belum rilis kini <b>sudah tersedia untuk MC {instance.minecraft_version}</b>!
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => handleReenableReleasedMods(newlyReleasedWaitingMods.map((m) => m.slug))}
+            className="mc-small-green-btn px-3 py-1 text-xs text-white inline-flex items-center gap-1.5 shrink-0"
+          >
+            <CheckCircle2 className="w-3.5 h-3.5" />
+            <span>Aktifkan Kembali ({newlyReleasedWaitingMods.length})</span>
+          </button>
         </div>
       )}
 
@@ -2735,6 +2831,19 @@ function TrackedModCard({
                 }`}
               >
                 {installedFile.enabled ? "Terpasang" : "Nonaktif"}
+              </span>
+            )}
+            {!modItem.enabled && modItem.waiting_for_mc_version === mcVersion && (
+              <span
+                className={`text-[9.5px] px-1.5 py-0.5 border ${
+                  compat?.compatible
+                    ? "bg-emerald-950/80 border-emerald-500/70 text-emerald-200"
+                    : "bg-sky-950/70 border-sky-600/60 text-sky-200"
+                }`}
+              >
+                {compat?.compatible
+                  ? `Baru Rilis di MC ${mcVersion}!`
+                  : `Dipantau untuk MC ${mcVersion}`}
               </span>
             )}
           </div>
