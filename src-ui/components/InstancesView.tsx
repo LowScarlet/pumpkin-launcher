@@ -34,6 +34,7 @@ import type {
 } from "../types";
 import { BackgroundsEditor } from "./BackgroundsEditor";
 import { InstanceIcon } from "./InstanceIcon";
+import { InstanceUpdateModal } from "./InstanceUpdateModal";
 import { ModsView } from "./ModsView";
 
 interface InstancesViewProps {
@@ -81,6 +82,10 @@ export function InstancesView({
   );
   const [exportingId, setExportingId] = useState<string | null>(null);
   const [importingPreset, setImportingPreset] = useState(false);
+  const [upgradeModal, setUpgradeModal] = useState<{
+    instance: InstanceProfile;
+    targetVersion: string;
+  } | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const javaInstances = sortInstances(getInstancesFor(config, "Java"));
@@ -727,8 +732,12 @@ export function InstancesView({
                       <select
                         value={mcVersions.includes(inst.minecraft_version) ? inst.minecraft_version : ""}
                         onChange={(e) => {
-                          if (e.target.value) {
-                            onUpdateInstance(inst.id, { minecraft_version: e.target.value });
+                          const nextVer = e.target.value;
+                          if (!nextVer || nextVer === inst.minecraft_version) return;
+                          if (isOnline && inst.loader_mode === "Fabric") {
+                            setUpgradeModal({ instance: inst, targetVersion: nextVer });
+                          } else {
+                            onUpdateInstance(inst.id, { minecraft_version: nextVer });
                           }
                         }}
                         className="bg-[#121215] border border-[#3a3a42] px-2.5 py-1.5 text-white outline-none"
@@ -750,9 +759,20 @@ export function InstancesView({
                       />
                       <button
                         type="button"
-                        onClick={() =>
-                          onUpdateInstance(inst.id, { minecraft_version: DEFAULT_MC_VERSION })
-                        }
+                        onClick={() => {
+                          if (
+                            isOnline &&
+                            inst.loader_mode === "Fabric" &&
+                            inst.minecraft_version !== DEFAULT_MC_VERSION
+                          ) {
+                            setUpgradeModal({
+                              instance: inst,
+                              targetVersion: DEFAULT_MC_VERSION,
+                            });
+                          } else {
+                            onUpdateInstance(inst.id, { minecraft_version: DEFAULT_MC_VERSION });
+                          }
+                        }}
                         className="px-2.5 py-1.5 bg-[#2a2a30] hover:bg-[#35353d] border border-[#3f3f48]"
                       >
                         Default ({DEFAULT_MC_VERSION})
@@ -870,6 +890,26 @@ export function InstancesView({
           );
         })}
       </div>
+      {upgradeModal && (
+        <InstanceUpdateModal
+          instance={upgradeModal.instance}
+          targetVersion={upgradeModal.targetVersion}
+          launchAfterUpdate={false}
+          onClose={() => setUpgradeModal(null)}
+          onApplyUpdate={async (updatedInstance) => {
+            onUpdateInstance(updatedInstance.id, {
+              minecraft_version: updatedInstance.minecraft_version,
+              fabric_loader_version: updatedInstance.fabric_loader_version,
+              default_mods: updatedInstance.default_mods,
+              extra_modrinth_mods: updatedInstance.extra_modrinth_mods,
+            });
+            setUpgradeModal(null);
+            setPresetMessage({
+              text: `Instance "${updatedInstance.name}" diperbarui ke MC ${updatedInstance.minecraft_version} dan mod lama sudah dirapikan.`,
+            });
+          }}
+        />
+      )}
     </div>
   );
 }

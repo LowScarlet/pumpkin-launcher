@@ -17,6 +17,7 @@ import {
   RotateCcw,
   Search,
   Share2,
+  ShieldCheck,
   Sparkles,
   Tag,
   Trash2,
@@ -39,6 +40,7 @@ import type {
   PendingModDependency,
   ResolvedModDependency,
 } from "../types";
+import { ModAuditModal, detectDuplicateModJars } from "./ModAuditModal";
 import { PacksManagerPanel } from "./PacksManagerPanel";
 
 interface ModsViewProps {
@@ -310,10 +312,31 @@ export function ModsView({
   const [installedQuery, setInstalledQuery] = useState("");
   const [installedStatus, setInstalledStatus] = useState<"all" | "enabled" | "disabled">("all");
   const [exportingPreset, setExportingPreset] = useState(false);
+  const [auditModalOpen, setAuditModalOpen] = useState(false);
 
   const allTrackedMods = useMemo(
     () => [...instance.default_mods, ...instance.extra_modrinth_mods],
     [instance.default_mods, instance.extra_modrinth_mods]
+  );
+
+  const duplicateJarCount = useMemo(() => {
+    const groups = detectDuplicateModJars(
+      installedFiles,
+      instance.minecraft_version,
+      allTrackedMods,
+      compatMap
+    );
+    return groups.reduce((acc, g) => acc + g.duplicates.length, 0);
+  }, [installedFiles, instance.minecraft_version, allTrackedMods, compatMap]);
+
+  const incompatibleEnabledCount = useMemo(
+    () =>
+      allTrackedMods.filter((m) => {
+        if (!m.enabled) return false;
+        const c = compatMap[m.slug];
+        return Boolean(c && !c.compatible);
+      }).length,
+    [allTrackedMods, compatMap]
   );
 
   const availableCategories = useMemo(() => {
@@ -1309,6 +1332,26 @@ export function ModsView({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            onClick={() => setAuditModalOpen(true)}
+            disabled={instance.loader_mode === "Vanilla"}
+            title="Cek file .jar duplikat, mod yang belum rilis di MC ini, dan update tersedia sekaligus"
+            className={`px-3 py-1.5 text-xs border inline-flex items-center gap-1.5 disabled:opacity-40 ${
+              duplicateJarCount > 0 || incompatibleEnabledCount > 0
+                ? "bg-amber-950/75 hover:bg-amber-900/80 border-amber-500/80 text-amber-100"
+                : "bg-[#1a222c] hover:bg-[#222d3a] border-sky-600/60 text-sky-200"
+            }`}
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            <span>Audit &amp; Bereskan Mod</span>
+            {duplicateJarCount + incompatibleEnabledCount > 0 && (
+              <span className="px-1.5 py-0.2 bg-red-600 text-white text-[10px] font-semibold">
+                {duplicateJarCount + incompatibleEnabledCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
             onClick={checkModUpdates}
             disabled={checkingUpdates || !isOnline || instance.loader_mode === "Vanilla"}
             title={
@@ -1350,6 +1393,37 @@ export function ModsView({
           <b>Vanilla</b>.
         </div>
       )}
+
+      {instance.loader_mode === "Fabric" &&
+        (duplicateJarCount > 0 || incompatibleEnabledCount > 0) && (
+          <div className="bg-amber-950/70 border border-amber-500/75 px-4 py-2.5 text-xs text-amber-100 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <b>Perhatian Mod MC {instance.minecraft_version}:</b>{" "}
+              {duplicateJarCount > 0 && (
+                <span>
+                  Terdeteksi <b>{duplicateJarCount} file .jar duplikat</b> di folder{" "}
+                  <code>mods/</code>
+                </span>
+              )}
+              {duplicateJarCount > 0 && incompatibleEnabledCount > 0 && <span> &amp; </span>}
+              {incompatibleEnabledCount > 0 && (
+                <span>
+                  <b>{incompatibleEnabledCount} mod aktif</b> belum rilis untuk MC{" "}
+                  {instance.minecraft_version}
+                </span>
+              )}
+              . Ini bisa membuat Fabric gagal jalan.
+            </div>
+            <button
+              type="button"
+              onClick={() => setAuditModalOpen(true)}
+              className="mc-small-green-btn px-3 py-1 text-xs text-white inline-flex items-center gap-1.5 shrink-0"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>Lihat &amp; Bereskan</span>
+            </button>
+          </div>
+        )}
 
       {/* ATLauncher-style Sub-Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#323238]">
@@ -2241,6 +2315,23 @@ export function ModsView({
               });
             }
           }}
+        />
+      )}
+
+      {/* Mod Health / Migration Audit Modal */}
+      {auditModalOpen && (
+        <ModAuditModal
+          instance={instance}
+          isOnline={isOnline}
+          onUpdateInstance={onUpdateInstance}
+          onConfigReplaced={onConfigReplaced}
+          onDone={async (msg) => {
+            setAuditModalOpen(false);
+            setUpdateStatusMsg(msg);
+            await refreshInstalled();
+            await checkCompatibility(true);
+          }}
+          onClose={() => setAuditModalOpen(false)}
         />
       )}
 
