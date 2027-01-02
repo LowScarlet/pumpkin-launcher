@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
+import { analyzeCrashLogs, buildDiscordCrashReport } from "../lib/crashAnalyzer";
 import type {
   InstanceProfile,
   PatchNoteEntry,
@@ -249,7 +250,13 @@ export function NewsConsoleView({
   const [levelFilter, setLevelFilter] = useState<LogLevelFilter>("ALL");
   const [autoScroll, setAutoScroll] = useState(true);
   const [copiedLogs, setCopiedLogs] = useState(false);
+  const [copiedCrash, setCopiedCrash] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
+
+  const crashDiagnosis = useMemo(
+    () => analyzeCrashLogs(snapshot.logs, snapshot.last_error),
+    [snapshot.logs, snapshot.last_error]
+  );
 
   const notes = feed?.notes ?? [];
   const filteredNotes = useMemo(() => {
@@ -325,6 +332,18 @@ export function NewsConsoleView({
     window.setTimeout(() => setCopiedLogs(false), 1600);
   };
 
+  const copyCrashReportForDiscord = () => {
+    const report = buildDiscordCrashReport(
+      instance,
+      crashDiagnosis,
+      snapshot.logs,
+      snapshot.last_error
+    );
+    navigator.clipboard.writeText(report);
+    setCopiedCrash(true);
+    window.setTimeout(() => setCopiedCrash(false), 1800);
+  };
+
   if (activeTab === "logs") {
     return (
       <div className="flex-1 flex flex-col min-h-0 p-6 gap-4">
@@ -364,7 +383,7 @@ export function NewsConsoleView({
               ) : (
                 <Copy className="w-3.5 h-3.5" />
               )}
-              <span>{copiedLogs ? "Disalin" : "Copy"}</span>
+              <span>{copiedLogs ? "Disalin" : "Salin Log"}</span>
             </button>
             <button
               type="button"
@@ -376,6 +395,63 @@ export function NewsConsoleView({
             </button>
           </div>
         </div>
+
+        {/* Crash / Error Diagnosis Summary Card */}
+        {crashDiagnosis && (
+          <div className="shrink-0 bg-gradient-to-r from-[#2b1416] via-[#211518] to-[#1a161c] border border-red-600/75 border-l-[4px] border-l-red-500 p-4 space-y-2.5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                <div className="min-w-0 space-y-1">
+                  <div className="text-xs font-semibold text-red-200 tracking-wide">
+                    RINGKASAN PENYEBAB CRASH: {crashDiagnosis.title}
+                  </div>
+                  <p className="text-xs text-stone-200 leading-relaxed">
+                    {crashDiagnosis.summary}
+                  </p>
+                  <p className="text-[11px] text-amber-200/95 leading-relaxed">
+                    <b>Saran:</b> {crashDiagnosis.suggestion}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  data-sfx="success"
+                  onClick={copyCrashReportForDiscord}
+                  className="px-3 py-1.5 text-xs bg-red-900/70 hover:bg-red-800/80 border border-red-500/70 text-white inline-flex items-center gap-1.5"
+                >
+                  {copiedCrash ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-300" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  <span>{copiedCrash ? "Tersalin untuk Discord!" : "Salin Ringkasan + Log"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => api.openFolder("crash-reports", instance.id)}
+                  className="px-2.5 py-1.5 text-xs bg-[#26262e] hover:bg-[#32323d] border border-[#444452] text-stone-200 inline-flex items-center gap-1.5"
+                  title="Buka folder crash-reports/ instance ini"
+                >
+                  <FolderOpen className="w-3.5 h-3.5 text-orange-400" />
+                  <span>crash-reports/</span>
+                </button>
+              </div>
+            </div>
+
+            {crashDiagnosis.matchedLines.length > 0 && (
+              <div className="bg-[#121014] border border-red-900/60 p-2.5 font-mono text-[10.5px] text-red-300/95 space-y-0.5 max-h-28 overflow-y-auto select-text">
+                {crashDiagnosis.matchedLines.map((line, idx) => (
+                  <div key={idx} className="whitespace-pre-wrap break-all">
+                    {line}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Log Viewer Card */}
         <div className="mc-card flex-1 flex flex-col min-h-0 p-4 gap-3">

@@ -182,6 +182,29 @@ impl JavaDistChoice {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingModDependency {
+    pub project_id: String,
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub version_id: Option<String>,
+    #[serde(default)]
+    pub version_number: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub download_url: Option<String>,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModToggleItem {
     pub slug: String,
     pub name: String,
@@ -196,6 +219,16 @@ pub struct ModToggleItem {
     pub version_number: Option<String>,
     #[serde(default)]
     pub filename: Option<String>,
+    #[serde(default)]
+    pub previous_version_id: Option<String>,
+    #[serde(default)]
+    pub previous_version_number: Option<String>,
+    #[serde(default)]
+    pub previous_filename: Option<String>,
+    #[serde(default)]
+    pub pending_dependencies: Vec<PendingModDependency>,
+    #[serde(default)]
+    pub waiting_for_mc_version: Option<String>,
 }
 
 /// Curated ATLauncher-style default Fabric mods (performance + essential utilities).
@@ -210,6 +243,11 @@ pub fn default_mods_catalog(enable_defaults: bool) -> Vec<ModToggleItem> {
         version_id: None,
         version_number: None,
         filename: None,
+        previous_version_id: None,
+        previous_version_number: None,
+        previous_filename: None,
+        pending_dependencies: Vec::new(),
+        waiting_for_mc_version: None,
     };
     vec![
         mk(

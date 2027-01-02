@@ -25,7 +25,10 @@ use crate::discord_rpc::{
     DiscordRpcManager, DiscordRpcStatus, LiveGamePresence, PresencePayload,
     extract_custom_zone_from_log, parse_mc_presence_log, unix_now_secs,
 };
-use crate::mods::{check_modrinth_compat, fetch_fabric_versions, sync_mod_toggles_on_disk};
+use crate::mods::{
+    check_modrinth_compat, fetch_fabric_versions, resolve_multiloader_dep_bypasses,
+    sync_mod_toggles_on_disk,
+};
 use crate::ms_pkce::authenticate_microsoft_pkce;
 use crate::servers_dat::ensure_server_registered;
 use crate::skins::sync_offline_skin_resource_pack;
@@ -1174,6 +1177,24 @@ pub async fn run_launch(
                         }
                     }
                 }
+            }
+
+            if !compatible_mods.is_empty() {
+                let (sanitized_mods, bypass_logs) = resolve_multiloader_dep_bypasses(
+                    &mods_dir,
+                    compatible_mods,
+                    mc_version,
+                    "fabric",
+                )
+                .await;
+                if !bypass_logs.is_empty()
+                    && let Ok(mut s) = inner.lock()
+                {
+                    for line in bypass_logs {
+                        s.push_log(line);
+                    }
+                }
+                compatible_mods = sanitized_mods;
             }
 
             let builder =

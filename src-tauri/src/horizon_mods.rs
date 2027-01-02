@@ -370,6 +370,9 @@ pub fn list_installed_horizon_mod_files(horizon_mods_dir: &Path) -> Vec<Installe
             filename,
             enabled,
             size_bytes,
+            icon_data_url: None,
+            mod_id: None,
+            version: None,
         });
     }
     out.sort_by(|a, b| a.filename.to_ascii_lowercase().cmp(&b.filename.to_ascii_lowercase()));

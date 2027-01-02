@@ -216,12 +216,14 @@ export function InstanceUpdateModal({
             version_id: null,
             version_number: info.version_number ?? null,
             filename: info.filename ?? null,
+            waiting_for_mc_version: null,
           };
         }
         if (info && !info.compatible && disableIncompatSlugs[m.slug]) {
           return {
             ...m,
             enabled: false,
+            waiting_for_mc_version: targetVersion,
           };
         }
         return m;

@@ -34,7 +34,9 @@ use config::{
 use horizon_mods::{HorizonInstalledSummary, HorizonModItem, HorizonModVersion};
 use lighty_launcher::prelude::{AppState, InstanceControl, Loader};
 use mods::{
-    FabricLoaderOption, InstalledModFile, ModCompatInfo, ModrinthSearchItem, ModrinthVersionItem,
+    ExportPresetResult, FabricLoaderOption, ImportPresetResult, InstalledModFile,
+    InstalledPackFile, ModCompatInfo, ModUpdateInfo, ModrinthSearchPage, ModrinthVersionItem,
+    ResolvedModDependency,
 };
 use rust_edition::{RustBinaryStatus, RustReleaseOption, stop_native_process};
 use screenshots::ScreenshotGroup;
@@ -721,10 +723,328 @@ async fn fetch_fabric_loader_versions(mc_version: String) -> Result<Vec<FabricLo
 async fn search_modrinth(
     query: String,
     mc_version: String,
-) -> Result<Vec<ModrinthSearchItem>, String> {
-    mods::search_modrinth_mods(&query, &mc_version, "fabric")
+    category: Option<String>,
+    offset: Option<u32>,
+) -> Result<ModrinthSearchPage, String> {
+    mods::search_modrinth_mods(
+        &query,
+        &mc_version,
+        "fabric",
+        category.as_deref(),
+        offset.unwrap_or(0),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn fetch_mod_categories(
+    slugs: Vec<String>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    mods::fetch_modrinth_categories(&slugs)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn resolve_mod_dependencies(
+    slug: String,
+    mc_version: String,
+) -> Result<Vec<ResolvedModDependency>, String> {
+    mods::resolve_modrinth_dependencies(&slug, &mc_version, "fabric")
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn check_mod_updates(
+    state: State<'_, BackendState>,
+    instance_id: String,
+) -> Result<Vec<ModUpdateInfo>, String> {
+    let (mc_version, tracked) = {
+        let cfg = state.config.lock().map_err(|e| e.to_string())?;
+        let inst = cfg
+            .find_instance(&instance_id)
+            .ok_or_else(|| "Instance tidak ditemukan.".to_string())?;
+        if inst.loader_mode != LoaderMode::Fabric {
+            return Ok(Vec::new());
+        }
+        let items: Vec<(String, Option<String>, Option<String>, Option<String>)> = inst
+            .default_mods
+            .iter()
+            .chain(&inst.extra_modrinth_mods)
+            .map(|m| {
+                (
+                    m.slug.clone(),
+                    m.version_id.clone(),
+                    m.version_number.clone(),
+                    m.filename.clone(),
+                )
+            })
+            .collect();
+        (inst.minecraft_version.clone(), items)
+    };
+    let mods_dir = LauncherConfig::instance_mods_dir(&instance_id);
+    mods::check_modrinth_updates(&mods_dir, &tracked, &mc_version, "fabric")
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn update_instance_mods(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    instance_id: String,
+    slugs: Vec<String>,
+) -> Result<LauncherConfig, String> {
+    let (mc_version, tracked) = {
+        let cfg = state.config.lock().map_err(|e| e.to_string())?;
+        let inst = cfg
+            .find_instance(&instance_id)
+            .ok_or_else(|| "Instance tidak ditemukan.".to_string())?;
+        let want: std::collections::HashSet<&str> = slugs.iter().map(|s| s.as_str()).collect();
+        let items: Vec<(String, Option<String>, Option<String>, Option<String>, bool)> = inst
+            .default_mods
+            .iter()
+            .chain(&inst.extra_modrinth_mods)
+            .filter(|m| want.is_empty() || want.contains(m.slug.as_str()))
+            .map(|m| {
+                (
+                    m.slug.clone(),
+                    m.version_id.clone(),
+                    m.version_number.clone(),
+                    m.filename.clone(),
+                    m.enabled,
+                )
+            })
+            .collect();
+        (inst.minecraft_version.clone(), items)
+    };
+
+    let mods_dir = LauncherConfig::instance_mods_dir(&instance_id);
+    let check_input: Vec<(String, Option<String>, Option<String>, Option<String>)> = tracked
+        .iter()
+        .map(|(s, vid, vnum, fname, _)| (s.clone(), vid.clone(), vnum.clone(), fname.clone()))
+        .collect();
+    let updates = mods::check_modrinth_updates(&mods_dir, &check_input, &mc_version, "fabric")
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut applied: Vec<(ModUpdateInfo, Option<String>)> = Vec::new();
+    for info in updates.into_iter().filter(|u| u.has_update) {
+        let enabled = tracked
+            .iter()
+            .find(|(s, _, _, _, _)| s == &info.slug)
+            .map(|(_, _, _, _, e)| *e)
+            .unwrap_or(true);
+        let backed_up = mods::apply_mod_update(
+            &mods_dir,
+            info.installed_filename.as_deref(),
+            &info.latest_download_url,
+            &info.latest_filename,
+            enabled,
+        )
+        .await
+        .map_err(|e| format!("Gagal update '{}': {e}", info.slug))?;
+        applied.push((info, backed_up));
+    }
+
+    let updated_cfg = {
+        let mut cfg = state.config.lock().map_err(|e| e.to_string())?;
+        if let Some(inst) = cfg.instances.iter_mut().find(|i| i.id == instance_id) {
+            for (info, backed_up) in &applied {
+                for item in inst
+                    .default_mods
+                    .iter_mut()
+                    .chain(inst.extra_modrinth_mods.iter_mut())
+                {
+                    if item.slug == info.slug {
+                        item.previous_version_id = info
+                            .current_version_id
+                            .clone()
+                            .or_else(|| item.version_id.clone());
+                        item.previous_version_number = info
+                            .current_version_number
+                            .clone()
+                            .or_else(|| item.version_number.clone());
+                        item.previous_filename = backed_up.clone().or_else(|| {
+                            info.installed_filename
+                                .as_deref()
+                                .map(|f| f.strip_suffix(".disabled").unwrap_or(f).to_string())
+                        });
+                        item.version_id = Some(info.latest_version_id.clone());
+                        item.version_number = Some(info.latest_version_number.clone());
+                        item.filename = Some(info.latest_filename.clone());
+                    }
+                }
+            }
+        }
+        cfg.normalize();
+        cfg.save().map_err(|e| e.to_string())?;
+        let cloned = cfg.clone();
+        let _ = app.emit(EVENT_CONFIG, &cloned);
+        cloned
+    };
+
+    if !applied.is_empty() {
+        let names: Vec<String> = applied
+            .iter()
+            .map(|(info, _)| format!("{} ({})", info.slug, info.latest_version_number))
+            .collect();
+        if let Ok(mut inner) = state.inner.lock() {
+            inner.push_log(format!(
+                "[Mods] Berhasil update {} mod: {}",
+                names.len(),
+                names.join(", ")
+            ));
+        }
+        state.emit_snapshot(&app);
+    }
+
+    Ok(updated_cfg)
+}
+
+#[tauri::command]
+async fn rollback_instance_mods(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    instance_id: String,
+    slugs: Vec<String>,
+) -> Result<LauncherConfig, String> {
+    let targets: Vec<(
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        bool,
+    )> = {
+        let cfg = state.config.lock().map_err(|e| e.to_string())?;
+        let inst = cfg
+            .find_instance(&instance_id)
+            .ok_or_else(|| "Instance tidak ditemukan.".to_string())?;
+        let want: std::collections::HashSet<&str> = slugs.iter().map(|s| s.as_str()).collect();
+        inst.default_mods
+            .iter()
+            .chain(&inst.extra_modrinth_mods)
+            .filter(|m| {
+                (want.is_empty() || want.contains(m.slug.as_str()))
+                    && (m.previous_filename.is_some() || m.previous_version_id.is_some())
+            })
+            .map(|m| {
+                (
+                    m.slug.clone(),
+                    m.filename.clone(),
+                    m.previous_filename.clone(),
+                    m.previous_version_id.clone(),
+                    m.previous_version_number.clone(),
+                    m.enabled,
+                )
+            })
+            .collect()
+    };
+
+    if targets.is_empty() {
+        return Err("Tidak ada mod dengan versi sebelumnya untuk dikembalikan.".to_string());
+    }
+
+    let mods_dir = LauncherConfig::instance_mods_dir(&instance_id);
+    let mut rolled_back: Vec<(String, String)> = Vec::new();
+    for (slug, cur_file, prev_file, prev_id, _, enabled) in &targets {
+        let restored_name = mods::rollback_mod_file(
+            &mods_dir,
+            slug,
+            cur_file.as_deref(),
+            prev_file.as_deref(),
+            prev_id.as_deref(),
+            *enabled,
+        )
+        .await
+        .map_err(|e| format!("Gagal mengembalikan '{slug}': {e}"))?;
+        let clean = restored_name
+            .strip_suffix(".disabled")
+            .unwrap_or(&restored_name)
+            .to_string();
+        rolled_back.push((slug.clone(), clean));
+    }
+
+    let updated_cfg = {
+        let mut cfg = state.config.lock().map_err(|e| e.to_string())?;
+        if let Some(inst) = cfg.instances.iter_mut().find(|i| i.id == instance_id) {
+            for (slug, restored_clean) in &rolled_back {
+                for item in inst
+                    .default_mods
+                    .iter_mut()
+                    .chain(inst.extra_modrinth_mods.iter_mut())
+                {
+                    if item.slug == *slug {
+                        item.version_id = item.previous_version_id.take();
+                        item.version_number = item.previous_version_number.take();
+                        item.previous_filename = None;
+                        item.filename = Some(restored_clean.clone());
+                    }
+                }
+            }
+        }
+        cfg.normalize();
+        cfg.save().map_err(|e| e.to_string())?;
+        let cloned = cfg.clone();
+        let _ = app.emit(EVENT_CONFIG, &cloned);
+        cloned
+    };
+
+    let names: Vec<String> = rolled_back.iter().map(|(s, _)| s.clone()).collect();
+    if let Ok(mut inner) = state.inner.lock() {
+        inner.push_log(format!(
+            "[Mods] Mengembalikan {} mod ke versi sebelum update: {}",
+            names.len(),
+            names.join(", ")
+        ));
+    }
+    state.emit_snapshot(&app);
+    Ok(updated_cfg)
+}
+
+#[tauri::command]
+fn get_downloads_dir(app: AppHandle) -> Result<String, String> {
+    let dir = app
+        .path()
+        .download_dir()
+        .map_err(|e| format!("Tidak dapat menemukan folder Downloads: {e}"))?;
+    Ok(dir.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn open_downloads_folder(app: AppHandle) -> Result<(), String> {
+    let dir = app
+        .path()
+        .download_dir()
+        .map_err(|e| format!("Tidak dapat menemukan folder Downloads: {e}"))?;
+    open_path(&dir);
+    Ok(())
+}
+
+#[tauri::command]
+fn import_mod_from_downloads(
+    app: AppHandle,
+    instance_id: String,
+    slug: String,
+    expected_filename: Option<String>,
+    enable: Option<bool>,
+) -> Result<Option<String>, String> {
+    let downloads_dir = app
+        .path()
+        .download_dir()
+        .map_err(|e| format!("Tidak dapat menemukan folder Downloads: {e}"))?;
+    let mods_dir = LauncherConfig::instance_mods_dir(&instance_id);
+    mods::import_dependency_from_downloads(
+        &downloads_dir,
+        &mods_dir,
+        &slug,
+        expected_filename.as_deref(),
+        enable.unwrap_or(true),
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -785,6 +1105,140 @@ fn delete_installed_mod(
     let dir = LauncherConfig::instance_mods_dir(&instance_id);
     mods::delete_installed_mod(&dir, &filename).map_err(|e| e.to_string())?;
     mods::list_installed_mods(&dir).map_err(|e| e.to_string())
+}
+
+fn resolve_instance_packs_dir(instance_id: &str, kind: &str) -> Result<std::path::PathBuf, String> {
+    let sub = match kind {
+        "resourcepacks" | "resourcepack" => "resourcepacks",
+        "shaderpacks" | "shaderpack" | "shader" | "shaders" => "shaderpacks",
+        _ => return Err("Jenis pack tidak dikenal.".to_string()),
+    };
+    Ok(LauncherConfig::instance_dir(instance_id).join(sub))
+}
+
+#[tauri::command]
+async fn search_modrinth_packs(
+    query: String,
+    mc_version: String,
+    project_type: String,
+    category: Option<String>,
+    offset: Option<u32>,
+    filter_mc_version: Option<bool>,
+) -> Result<ModrinthSearchPage, String> {
+    mods::search_modrinth_packs(
+        &query,
+        &mc_version,
+        &project_type,
+        category.as_deref(),
+        offset.unwrap_or(0),
+        filter_mc_version.unwrap_or(true),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn install_modrinth_pack(
+    instance_id: String,
+    slug: String,
+    mc_version: String,
+    project_type: String,
+) -> Result<Vec<InstalledPackFile>, String> {
+    let dir = resolve_instance_packs_dir(&instance_id, &project_type)?;
+    mods::install_modrinth_pack(&dir, &slug, &mc_version, &project_type)
+        .await
+        .map_err(|e| e.to_string())?;
+    mods::list_installed_packs(&dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_installed_packs(
+    instance_id: String,
+    kind: String,
+) -> Result<Vec<InstalledPackFile>, String> {
+    let dir = resolve_instance_packs_dir(&instance_id, &kind)?;
+    mods::list_installed_packs(&dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn toggle_installed_pack(
+    instance_id: String,
+    kind: String,
+    filename: String,
+    enable: bool,
+) -> Result<Vec<InstalledPackFile>, String> {
+    let dir = resolve_instance_packs_dir(&instance_id, &kind)?;
+    mods::toggle_installed_pack(&dir, &filename, enable).map_err(|e| e.to_string())?;
+    mods::list_installed_packs(&dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_installed_pack(
+    instance_id: String,
+    kind: String,
+    filename: String,
+) -> Result<Vec<InstalledPackFile>, String> {
+    let dir = resolve_instance_packs_dir(&instance_id, &kind)?;
+    mods::delete_installed_pack(&dir, &filename).map_err(|e| e.to_string())?;
+    mods::list_installed_packs(&dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_instance_preset(
+    state: State<'_, BackendState>,
+    instance_id: String,
+    include_configs: Option<bool>,
+) -> Result<ExportPresetResult, String> {
+    let inst = {
+        let cfg = state.config.lock().map_err(|e| e.to_string())?;
+        cfg.find_instance(&instance_id)
+            .cloned()
+            .ok_or_else(|| "Instance tidak ditemukan.".to_string())?
+    };
+    let out_dir = LauncherConfig::root_dir().join("presets");
+    let inst_dir = LauncherConfig::instance_dir(&instance_id);
+    mods::export_instance_preset_to_dir(&inst, &inst_dir, &out_dir, include_configs.unwrap_or(true))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn import_instance_preset(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    filename: String,
+    base64_data: String,
+) -> Result<ImportPresetResult, String> {
+    let bytes = screenshots::decode_base64(&base64_data)
+        .map_err(|e| format!("Gagal membaca data file preset: {e}"))?;
+    let fallback_name = filename
+        .trim()
+        .trim_end_matches(".mrpack")
+        .trim_end_matches(".zip")
+        .to_string();
+
+    let mut cfg_snapshot = {
+        let guard = state.config.lock().map_err(|e| e.to_string())?;
+        guard.clone()
+    };
+    let instances_root = LauncherConfig::instances_dir();
+    let (instance_id, instance_name, imported_mods, extracted_overrides) =
+        mods::import_instance_preset_bytes(&mut cfg_snapshot, &instances_root, &bytes, &fallback_name)
+            .await
+            .map_err(|e| e.to_string())?;
+
+    cfg_snapshot.save().map_err(|e| e.to_string())?;
+    {
+        let mut guard = state.config.lock().map_err(|e| e.to_string())?;
+        *guard = cfg_snapshot.clone();
+    }
+    let _ = app.emit(EVENT_CONFIG, &cfg_snapshot);
+    Ok(ImportPresetResult {
+        config: cfg_snapshot,
+        instance_id,
+        instance_name,
+        imported_mods,
+        extracted_overrides,
+    })
 }
 
 #[tauri::command]
@@ -1436,8 +1890,12 @@ fn open_folder(
     });
     let target = match kind.as_str() {
         "root" => LauncherConfig::root_dir(),
+        "presets" => LauncherConfig::root_dir().join("presets"),
         "instances" => LauncherConfig::instances_dir(),
         "mods" => LauncherConfig::instance_mods_dir(&active_id),
+        "resourcepacks" => LauncherConfig::instance_dir(&active_id).join("resourcepacks"),
+        "shaderpacks" => LauncherConfig::instance_dir(&active_id).join("shaderpacks"),
+        "crash-reports" => LauncherConfig::instance_dir(&active_id).join("crash-reports"),
         "horizon-mods" => LauncherConfig::instance_horizon_mods_dir(&active_id),
         "bin" => LauncherConfig::instance_bin_dir(&active_id),
         "screenshots" => LauncherConfig::instance_screenshots_dir(&active_id),
@@ -1469,6 +1927,117 @@ fn open_path(path: &Path) {
     }
 }
 
+#[cfg(target_os = "windows")]
+const WINDOWS_WEBVIEW_ARGS: &str = "--disable-background-networking --disable-features=msSmartScreenProtection,Translate,OptimizationHints,MediaRouter --renderer-process-limit=1 --js-flags=--max-old-space-size=160";
+
+const ATLAS_LOGIN_URL: &str = "https://www.pumpkinproject.my.id/auth/login?next=/map";
+const ATLAS_MAP_URL: &str = "https://map.pumpkinproject.my.id/";
+const EVENT_ATLAS_LOGIN_UPDATED: &str = "launcher://atlas-login-updated";
+
+#[cfg(any(target_os = "windows", test))]
+fn is_allowed_main_window_url(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "tauri" | "about" => true,
+        "http" | "https" => {
+            if url.host_str() == Some("tauri.localhost") {
+                return true;
+            }
+            #[cfg(debug_assertions)]
+            if matches!(url.host_str(), Some("localhost" | "127.0.0.1"))
+                && url.port() == Some(1420)
+            {
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_pumpkin_atlas_url(url: &tauri::Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    match url.host_str().map(|h| h.to_ascii_lowercase()) {
+        Some(host) => host == "pumpkinproject.my.id" || host.ends_with(".pumpkinproject.my.id"),
+        None => false,
+    }
+}
+
+fn open_atlas_window(app: &AppHandle, target_url: tauri::Url) {
+    if let Some(existing) = app.get_webview_window("atlas-login") {
+        let _ = existing.navigate(target_url);
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return;
+    }
+
+    let webview_dir = LauncherConfig::webview_dir();
+    let _ = std::fs::create_dir_all(&webview_dir);
+    let saw_oauth = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_oauth_nav = Arc::clone(&saw_oauth);
+    let nav_app = app.clone();
+
+    let mut builder =
+        WebviewWindowBuilder::new(app, "atlas-login", WebviewUrl::External(target_url))
+            .title("World Atlas — Pumpkin Project")
+            .inner_size(980.0, 700.0)
+            .min_inner_size(480.0, 560.0)
+            .center()
+            .resizable(true)
+            .data_directory(webview_dir)
+            .on_navigation(move |url| {
+                let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+                let path = url.path();
+                if host.ends_with("discord.com")
+                    || host.ends_with("discordapp.com")
+                    || ((host == "pumpkinproject.my.id"
+                        || host.ends_with(".pumpkinproject.my.id"))
+                        && path.starts_with("/auth"))
+                {
+                    saw_oauth_nav.store(true, std::sync::atomic::Ordering::Relaxed);
+                } else if saw_oauth_nav.load(std::sync::atomic::Ordering::Relaxed)
+                    && (host == "pumpkinproject.my.id" || host == "www.pumpkinproject.my.id")
+                    && (path.is_empty() || path == "/")
+                {
+                    saw_oauth_nav.store(false, std::sync::atomic::Ordering::Relaxed);
+                    let redirect_app = nav_app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(w) = redirect_app.get_webview_window("atlas-login")
+                            && let Ok(map_url) = tauri::Url::parse(ATLAS_MAP_URL)
+                        {
+                            let _ = w.navigate(map_url);
+                        }
+                    });
+                    return false;
+                }
+                true
+            });
+
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.additional_browser_args(WINDOWS_WEBVIEW_ARGS);
+    }
+
+    if let Ok(win) = builder.build() {
+        let emit_app = app.clone();
+        win.on_window_event(move |ev| {
+            if matches!(ev, tauri::WindowEvent::Destroyed) {
+                let _ = emit_app.emit(EVENT_ATLAS_LOGIN_UPDATED, ());
+            }
+        });
+    }
+}
+
+#[tauri::command]
+fn open_atlas_login(app: AppHandle) -> Result<(), String> {
+    let url = tauri::Url::parse(ATLAS_LOGIN_URL).map_err(|e| e.to_string())?;
+    open_atlas_window(&app, url);
+    Ok(())
+}
+
 pub fn run() {
     if let Err(err) = AppState::init(APP_ID) {
         eprintln!("Failed to initialize AppState: {err}");
@@ -1489,6 +2058,7 @@ pub fn run() {
         .setup(move |app| {
             let webview_dir = LauncherConfig::webview_dir();
             let _ = std::fs::create_dir_all(&webview_dir);
+            let nav_handle = app.handle().clone();
             let mut win_builder =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                     .title("Pumpkin Launcher")
@@ -1496,12 +2066,34 @@ pub fn run() {
                     .min_inner_size(900.0, 580.0)
                     .center()
                     .resizable(true)
-                    .data_directory(webview_dir);
+                    .data_directory(webview_dir)
+                    .on_new_window(|url, _features| {
+                        if matches!(url.scheme(), "http" | "https") {
+                            open_url_in_browser(url.as_str());
+                        }
+                        tauri::webview::NewWindowResponse::Deny
+                    });
             #[cfg(target_os = "windows")]
             {
-                win_builder = win_builder.additional_browser_args(
-                    "--disable-background-networking --disable-features=msSmartScreenProtection,Translate,OptimizationHints,MediaRouter --renderer-process-limit=1 --js-flags=--max-old-space-size=160",
-                );
+                win_builder = win_builder
+                    .on_navigation(move |url| {
+                        if is_allowed_main_window_url(url) {
+                            true
+                        } else if is_pumpkin_atlas_url(url) {
+                            let app_clone = nav_handle.clone();
+                            let target = url.clone();
+                            tauri::async_runtime::spawn(async move {
+                                open_atlas_window(&app_clone, target);
+                            });
+                            false
+                        } else {
+                            if matches!(url.scheme(), "http" | "https") {
+                                open_url_in_browser(url.as_str());
+                            }
+                            false
+                        }
+                    })
+                    .additional_browser_args(WINDOWS_WEBVIEW_ARGS);
             }
             let main_win = win_builder.build()?;
             let _ = main_win.set_zoom(config.ui_scale);
@@ -1691,12 +2283,27 @@ pub fn run() {
             fetch_minecraft_versions,
             fetch_fabric_loader_versions,
             search_modrinth,
+            fetch_mod_categories,
+            resolve_mod_dependencies,
             check_mods_compat,
+            check_mod_updates,
+            update_instance_mods,
+            rollback_instance_mods,
+            get_downloads_dir,
+            open_downloads_folder,
+            import_mod_from_downloads,
             fetch_modrinth_versions,
             cleanup_mod_files,
             list_installed_mods,
             toggle_installed_mod,
             delete_installed_mod,
+            search_modrinth_packs,
+            install_modrinth_pack,
+            list_installed_packs,
+            toggle_installed_pack,
+            delete_installed_pack,
+            export_instance_preset,
+            import_instance_preset,
             fetch_horizon_mod_catalog,
             install_horizon_mod,
             list_installed_horizon_mods,
@@ -1724,7 +2331,48 @@ pub fn run() {
             fetch_minecraft_textures,
             open_folder,
             open_external_url,
+            open_atlas_login,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_allowed_main_window_url, is_pumpkin_atlas_url};
+
+    #[test]
+    fn allows_launcher_origins_and_blocks_external_sites() {
+        let allowed = [
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/",
+            "https://tauri.localhost/index.html",
+            "about:blank",
+        ];
+        for raw in allowed {
+            let url = tauri::Url::parse(raw).unwrap();
+            assert!(is_allowed_main_window_url(&url), "should allow {raw}");
+        }
+
+        let blocked = [
+            "https://pumpkinproject.my.id/",
+            "https://map.pumpkinproject.my.id/",
+            "https://discord.com/oauth2/authorize",
+            "http://example.com/",
+        ];
+        for raw in blocked {
+            let url = tauri::Url::parse(raw).unwrap();
+            assert!(!is_allowed_main_window_url(&url), "should block {raw}");
+        }
+
+        assert!(is_pumpkin_atlas_url(
+            &tauri::Url::parse("https://www.pumpkinproject.my.id/auth/login?next=/map").unwrap()
+        ));
+        assert!(is_pumpkin_atlas_url(
+            &tauri::Url::parse("https://map.pumpkinproject.my.id/").unwrap()
+        ));
+        assert!(!is_pumpkin_atlas_url(
+            &tauri::Url::parse("https://evil-pumpkinproject.my.id/").unwrap()
+        ));
+    }
 }

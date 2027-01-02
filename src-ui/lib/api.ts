@@ -7,18 +7,23 @@ import type {
   CreateInstanceRequest,
   DiscordWidgetData,
   Edition,
+  ExportPresetResult,
   FabricLoaderOption,
   HorizonInstalledSummary,
   HorizonModItem,
   HorizonModVersion,
+  ImportPresetResult,
   InstalledModFile,
+  InstalledPackFile,
   InstanceProfile,
   LauncherConfig,
   McPanoramaItem,
   MinecraftTextures,
   ModCompatInfo,
-  ModrinthSearchItem,
+  ModUpdateInfo,
+  ModrinthSearchPage,
   ModrinthVersionItem,
+  ResolvedModDependency,
   OfficialBackgroundItem,
   PatchNotesFeed,
   PumpkinServerHub,
@@ -109,10 +114,44 @@ export const api = {
   fetchMinecraftVersions: () => invoke<string[]>("fetch_minecraft_versions"),
   fetchFabricLoaderVersions: (mcVersion: string) =>
     invoke<FabricLoaderOption[]>("fetch_fabric_loader_versions", { mcVersion }),
-  searchModrinth: (query: string, mcVersion: string) =>
-    invoke<ModrinthSearchItem[]>("search_modrinth", { query, mcVersion }),
+  searchModrinth: (
+    query: string,
+    mcVersion: string,
+    category?: string,
+    offset?: number
+  ) =>
+    invoke<ModrinthSearchPage>("search_modrinth", {
+      query,
+      mcVersion,
+      category: category ?? null,
+      offset: offset ?? 0,
+    }),
+  fetchModCategories: (slugs: string[]) =>
+    invoke<Record<string, string>>("fetch_mod_categories", { slugs }),
+  resolveModDependencies: (slug: string, mcVersion: string) =>
+    invoke<ResolvedModDependency[]>("resolve_mod_dependencies", { slug, mcVersion }),
   checkModsCompat: (slugs: string[], mcVersion: string) =>
     invoke<ModCompatInfo[]>("check_mods_compat", { slugs, mcVersion }),
+  checkModUpdates: (instanceId: string) =>
+    invoke<ModUpdateInfo[]>("check_mod_updates", { instanceId }),
+  updateInstanceMods: (instanceId: string, slugs: string[]) =>
+    invoke<LauncherConfig>("update_instance_mods", { instanceId, slugs }),
+  rollbackInstanceMods: (instanceId: string, slugs: string[]) =>
+    invoke<LauncherConfig>("rollback_instance_mods", { instanceId, slugs }),
+  getDownloadsDir: () => invoke<string>("get_downloads_dir"),
+  openDownloadsFolder: () => invoke<void>("open_downloads_folder"),
+  importModFromDownloads: (
+    instanceId: string,
+    slug: string,
+    expectedFilename?: string | null,
+    enable = true
+  ) =>
+    invoke<string | null>("import_mod_from_downloads", {
+      instanceId,
+      slug,
+      expectedFilename: expectedFilename ?? null,
+      enable,
+    }),
   fetchModrinthVersions: (slug: string, mcVersion: string, filterMcVersion = true) =>
     invoke<ModrinthVersionItem[]>("fetch_modrinth_versions", {
       slug,
@@ -135,6 +174,51 @@ export const api = {
     invoke<InstalledModFile[]>("toggle_installed_mod", { instanceId, filename, enable }),
   deleteInstalledMod: (instanceId: string, filename: string) =>
     invoke<InstalledModFile[]>("delete_installed_mod", { instanceId, filename }),
+  searchModrinthPacks: (
+    query: string,
+    mcVersion: string,
+    projectType: "resourcepack" | "shader",
+    category?: string,
+    offset?: number,
+    filterMcVersion = true
+  ) =>
+    invoke<ModrinthSearchPage>("search_modrinth_packs", {
+      query,
+      mcVersion,
+      projectType,
+      category: category ?? null,
+      offset: offset ?? 0,
+      filterMcVersion,
+    }),
+  installModrinthPack: (
+    instanceId: string,
+    slug: string,
+    mcVersion: string,
+    projectType: "resourcepack" | "shader"
+  ) =>
+    invoke<InstalledPackFile[]>("install_modrinth_pack", {
+      instanceId,
+      slug,
+      mcVersion,
+      projectType,
+    }),
+  listInstalledPacks: (instanceId: string, kind: "resourcepacks" | "shaderpacks") =>
+    invoke<InstalledPackFile[]>("list_installed_packs", { instanceId, kind }),
+  toggleInstalledPack: (
+    instanceId: string,
+    kind: "resourcepacks" | "shaderpacks",
+    filename: string,
+    enable: boolean
+  ) => invoke<InstalledPackFile[]>("toggle_installed_pack", { instanceId, kind, filename, enable }),
+  deleteInstalledPack: (
+    instanceId: string,
+    kind: "resourcepacks" | "shaderpacks",
+    filename: string
+  ) => invoke<InstalledPackFile[]>("delete_installed_pack", { instanceId, kind, filename }),
+  exportInstancePreset: (instanceId: string, includeConfigs = true) =>
+    invoke<ExportPresetResult>("export_instance_preset", { instanceId, includeConfigs }),
+  importInstancePreset: (filename: string, base64Data: string) =>
+    invoke<ImportPresetResult>("import_instance_preset", { filename, base64Data }),
   fetchHorizonModCatalog: (params?: {
     query?: string;
     kindFilter?: string;
@@ -209,9 +293,13 @@ export const api = {
   openFolder: (
     kind:
       | "root"
+      | "presets"
       | "instances"
       | "instance"
       | "mods"
+      | "resourcepacks"
+      | "shaderpacks"
+      | "crash-reports"
       | "horizon-mods"
       | "bin"
       | "screenshots"
@@ -221,6 +309,9 @@ export const api = {
     instanceId?: string
   ) => invoke<void>("open_folder", { kind, instanceId: instanceId ?? null }),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
+  openAtlasLogin: () => invoke<void>("open_atlas_login"),
+  onAtlasLoginUpdated: (cb: () => void): Promise<UnlistenFn> =>
+    listen<void>("launcher://atlas-login-updated", () => cb()),
   onSnapshot: (cb: (snap: RuntimeSnapshot) => void): Promise<UnlistenFn> =>
     listen<RuntimeSnapshot>("launcher://snapshot", (ev) => cb(ev.payload)),
   onConfig: (cb: (cfg: LauncherConfig) => void): Promise<UnlistenFn> =>
