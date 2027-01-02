@@ -23,9 +23,10 @@ $CargoToml    = Join-Path $LauncherRoot "src-tauri\Cargo.toml"
 $TauriConf    = Join-Path $LauncherRoot "src-tauri\tauri.conf.json"
 $ReleaseExe   = Join-Path $LauncherRoot "src-tauri\target\release\pumpkincraft-tauri.exe"
 $PortableDir  = Join-Path $LauncherRoot "portable\PumpkinLauncher"
-$PortableExe  = Join-Path $PortableDir "PumpkinLauncher.exe"
-$ZipLatest    = Join-Path $LauncherRoot "portable\PumpkinLauncher-Portable.zip"
-$ZipVersioned = Join-Path $LauncherRoot "portable\PumpkinLauncher-Portable-v$Version.zip"
+$PortableExe  = Join-Path $PortableDir "PLauncher.exe"
+$LegacyExe    = Join-Path $PortableDir "PumpkinLauncher.exe"
+$ZipLatest    = Join-Path $LauncherRoot "portable\PLauncher-Portable.zip"
+$ZipVersioned = Join-Path $LauncherRoot "portable\PLauncher-Portable-v$Version.zip"
 $ChecksumFile = Join-Path $LauncherRoot "portable\release-v$Version-checksums.txt"
 
 # Ensure Cargo & MinGW GCC toolchain are on PATH
@@ -60,18 +61,19 @@ if (-not $SkipTests) {
 }
 
 Write-Host "`n=== [4/6] Stopping running Pumpkin Launcher instances ===" -ForegroundColor Cyan
-Get-Process -Name "PumpkinLauncher","pumpkincraft-tauri" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process -Name "PLauncher","PumpkinLauncher","pumpkincraft-tauri" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
 Write-Host "`n=== [5/6] Building Tauri Release Binary (--features custom-protocol) ===" -ForegroundColor Cyan
 cargo build --release --manifest-path $CargoToml --features custom-protocol
 if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed." }
 
 Write-Host "`n=== [6/6] Packaging Clean Portable Zip & Computing SHA-256 ===" -ForegroundColor Cyan
-Get-Process -Name "PumpkinLauncher","pumpkincraft-tauri" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process -Name "PLauncher","PumpkinLauncher","pumpkincraft-tauri" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 600
 New-Item -ItemType Directory -Force -Path $PortableDir | Out-Null
 Copy-Item -Force $ReleaseExe $PortableExe
-# Remove duplicate raw Cargo .exe so only portable/PumpkinLauncher/PumpkinLauncher.exe exists
+# Remove legacy PumpkinLauncher.exe and duplicate raw Cargo .exe so only portable/PumpkinLauncher/PLauncher.exe exists
+Remove-Item -Force $LegacyExe -ErrorAction SilentlyContinue
 Remove-Item -Force $ReleaseExe -ErrorAction SilentlyContinue
 
 $bundleFiles = @($PortableExe)

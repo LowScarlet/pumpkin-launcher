@@ -13,15 +13,21 @@ pub const APP_ID: &str = "PumpkinLauncher";
 pub const DEFAULT_INSTANCE_ID: &str = "pumpkincraft";
 pub const DEFAULT_INSTANCE_NAME: &str = "PumpkinCraft";
 pub const DEFAULT_RUST_INSTANCE_ID: &str = "pumpkincraft-rust";
-pub const DEFAULT_RUST_INSTANCE_NAME: &str = "PumpkinCraft Rust Edition";
-pub const DEFAULT_MC_VERSION: &str = "26.3";
+pub const DEFAULT_RUST_INSTANCE_NAME: &str = "PumpkinCraft";
+pub const DEFAULT_MC_VERSION: &str = "26.4.1";
+pub const DEFAULT_RUST_MC_VERSION: &str = "26.4.1";
 /// Default production Minecraft server address for the official PumpkinCraft instance.
 /// Can be overridden at compile time via `PUMPKIN_SERVER_IP` (e.g. GitHub Actions repository variable).
 pub const DEFAULT_SERVER_PROD: &str = match option_env!("PUMPKIN_SERVER_IP") {
     Some(addr) if !addr.is_empty() => addr,
     _ => "mc.pumpkinproject.my.id",
 };
-pub const DEFAULT_POMME_REPO: &str = "PommeMC/Client";
+pub const DEFAULT_HORIZON_REPO: &str = "horizon-rust/horizon";
+pub const DEFAULT_HORIZON_TAG: &str = "nightly";
+/// Pre-built Horizon (Rust Edition) bundled with Simple Voice Chat native mod (`JKearnsl/voice-chat`),
+/// built via GitHub Actions (`build-horizon-voice.yml`) so players get 1-click voice chat without local compilation.
+pub const DEFAULT_HORIZON_VOICE_REPO: &str = "LowScarlet/pumpkin-launcher";
+pub const DEFAULT_HORIZON_VOICE_TAG: &str = "horizon-nightly";
 
 /// Compile-time Azure App Registration Client ID (Public Client / Device Code Flow).
 /// Set `PUMPKIN_MS_CLIENT_ID=<your-client-id>` when running `cargo build --release`
@@ -387,7 +393,7 @@ impl InstanceProfile {
             name: DEFAULT_RUST_INSTANCE_NAME.to_string(),
             edition: Edition::Rust,
             is_default: true,
-            minecraft_version: DEFAULT_MC_VERSION.to_string(),
+            minecraft_version: DEFAULT_RUST_MC_VERSION.to_string(),
             loader_mode: LoaderMode::Vanilla,
             fabric_loader_version: String::new(),
             server_address: DEFAULT_SERVER_PROD.to_string(),
@@ -398,8 +404,8 @@ impl InstanceProfile {
             default_mods: Vec::new(),
             extra_modrinth_mods: Vec::new(),
             rust_source: RustClientSource::GitHubRelease,
-            rust_github_repo: DEFAULT_POMME_REPO.to_string(),
-            rust_release_tag: String::new(),
+            rust_github_repo: DEFAULT_HORIZON_VOICE_REPO.to_string(),
+            rust_release_tag: DEFAULT_HORIZON_VOICE_TAG.to_string(),
             rust_executable_path: String::new(),
             rust_launch_args: String::new(),
             use_official_backgrounds: true,
@@ -428,6 +434,9 @@ impl InstanceProfile {
         if self.name.trim().is_empty()
             || (self.id == DEFAULT_INSTANCE_ID
                 && self.name.trim().eq_ignore_ascii_case("PumpkinCraft Official"))
+            || (self.id == DEFAULT_RUST_INSTANCE_ID
+                && (self.name.trim().eq_ignore_ascii_case("PumpkinCraft Rust Edition")
+                    || self.name.trim().eq_ignore_ascii_case("PumpkinCraft Rust")))
         {
             self.name = if self.is_default {
                 match self.edition {
@@ -448,7 +457,15 @@ impl InstanceProfile {
         }
         self.fabric_loader_version = self.fabric_loader_version.trim().to_string();
         self.server_address = self.server_address.trim().to_string();
-        if self.is_default && self.server_address.is_empty() {
+        if self.is_default
+            && (self.server_address.is_empty()
+                || self
+                    .server_address
+                    .eq_ignore_ascii_case("play.pumpkincraft.net")
+                || self
+                    .server_address
+                    .eq_ignore_ascii_case("play.pumpkincraft.net:25565"))
+        {
             self.server_address = DEFAULT_SERVER_PROD.to_string();
         }
         // Always auto-register configured server into instances/<id>/servers.dat.
@@ -488,18 +505,31 @@ impl InstanceProfile {
                 }
             }
         } else if self.is_default
-            && self.rust_source == RustClientSource::Horizon
             && self.rust_executable_path.is_empty()
+            && (self.rust_source == RustClientSource::Horizon
+                || self.rust_github_repo.is_empty()
+                || self.rust_github_repo.eq_ignore_ascii_case("PommeMC/Client")
+                || (self.rust_github_repo.eq_ignore_ascii_case(DEFAULT_HORIZON_REPO)
+                    && (self.rust_release_tag.is_empty()
+                        || self.rust_release_tag.eq_ignore_ascii_case(DEFAULT_HORIZON_TAG))))
         {
-            // Upgrade previous default Horizon config (which required an external launcher)
-            // to direct 1-click PommeMC/Client unless the user configured a local binary.
+            // Upgrade default Rust instance to PumpkinCraft's pre-built Horizon + Simple Voice Chat
+            // release (`horizon-voice-nightly`, falls back automatically to upstream `horizon-rust/horizon`
+            // if the pre-built release is not yet published).
             self.rust_source = RustClientSource::GitHubRelease;
-            self.rust_github_repo = DEFAULT_POMME_REPO.to_string();
+            self.rust_github_repo = DEFAULT_HORIZON_VOICE_REPO.to_string();
+            self.rust_release_tag = DEFAULT_HORIZON_VOICE_TAG.to_string();
+            if self.minecraft_version == DEFAULT_MC_VERSION {
+                self.minecraft_version = DEFAULT_RUST_MC_VERSION.to_string();
+            }
             self.auto_join_server = true;
         } else if self.rust_source == RustClientSource::GitHubRelease
             && self.rust_github_repo.is_empty()
         {
-            self.rust_github_repo = DEFAULT_POMME_REPO.to_string();
+            self.rust_github_repo = DEFAULT_HORIZON_VOICE_REPO.to_string();
+            if self.rust_release_tag.is_empty() {
+                self.rust_release_tag = DEFAULT_HORIZON_VOICE_TAG.to_string();
+            }
         }
     }
 
@@ -593,6 +623,279 @@ impl AccountProfile {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct GameOptionsDefaults {
+    /// Field of View in degrees (30..=110; Minecraft `options.txt` stores `(fov - 70) / 40`).
+    pub fov: u16,
+    /// GUI Scale (0 = Auto, 1..=4).
+    pub gui_scale: u8,
+    /// Render distance in chunks (2..=32).
+    pub render_distance: u8,
+    /// Max FPS cap (30..=260; 260 = Unlimited).
+    pub max_fps: u16,
+    /// Brightness percentage (0..=100; `options.txt` stores `0.0..=1.0`).
+    pub gamma: u8,
+    /// Auto-Jump (`false` by default).
+    pub auto_jump: bool,
+    /// Skip vanilla tutorial toast (`tutorialStep:none`).
+    pub skip_tutorial: bool,
+}
+
+impl Default for GameOptionsDefaults {
+    fn default() -> Self {
+        Self {
+            fov: 110,
+            gui_scale: 3,
+            render_distance: 12,
+            max_fps: 120,
+            gamma: 100,
+            auto_jump: false,
+            skip_tutorial: true,
+        }
+    }
+}
+
+impl GameOptionsDefaults {
+    pub fn normalize(&mut self) {
+        self.fov = self.fov.clamp(30, 110);
+        self.gui_scale = self.gui_scale.min(4);
+        self.render_distance = self.render_distance.clamp(2, 32);
+        self.max_fps = self.max_fps.clamp(30, 260);
+        self.gamma = self.gamma.min(100);
+    }
+
+    pub fn to_option_pairs(&self) -> Vec<(&'static str, String)> {
+        let mut norm = self.clone();
+        norm.normalize();
+        // Minecraft `options.txt` stores FOV as `(degrees - 70.0) / 40.0`
+        let fov_raw = (norm.fov as f64 - 70.0) / 40.0;
+        let fov_str = format!("{fov_raw:.4}")
+            .trim_end_matches('0')
+            .to_string();
+        let fov_str = if fov_str.ends_with('.') {
+            format!("{fov_str}0")
+        } else {
+            fov_str
+        };
+        let gamma_raw = norm.gamma as f64 / 100.0;
+        let gamma_str = format!("{gamma_raw:.2}")
+            .trim_end_matches('0')
+            .to_string();
+        let gamma_str = if gamma_str.ends_with('.') {
+            format!("{gamma_str}0")
+        } else {
+            gamma_str
+        };
+
+        let mut pairs = vec![
+            ("fov", fov_str),
+            ("guiScale", norm.gui_scale.to_string()),
+            ("renderDistance", norm.render_distance.to_string()),
+            ("maxFps", norm.max_fps.to_string()),
+            ("gamma", gamma_str),
+            ("autoJump", norm.auto_jump.to_string()),
+        ];
+        if norm.skip_tutorial {
+            pairs.push(("tutorialStep", "none".to_string()));
+        }
+        pairs
+    }
+}
+
+/// Seeds `<game_dir>/options.txt` with `defaults` ONLY if `options.txt` does not exist yet,
+/// so both Java Edition and Rust Edition (Horizon) start with preferred FOV/GUI Scale/etc.
+/// without ever overwriting settings the player customized in-game.
+pub fn ensure_default_game_options(
+    game_dir: &Path,
+    defaults: &GameOptionsDefaults,
+) -> std::io::Result<bool> {
+    let path = game_dir.join("options.txt");
+    if path.exists() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(game_dir)?;
+    let mut content = String::new();
+    for (k, v) in defaults.to_option_pairs() {
+        content.push_str(k);
+        content.push(':');
+        content.push_str(&v);
+        content.push('\n');
+    }
+    let tmp = game_dir.join("options.txt.tmp");
+    std::fs::write(&tmp, content)?;
+    std::fs::rename(tmp, path)?;
+    Ok(true)
+}
+
+/// Applies `defaults` into `<game_dir>/options.txt`, updating only the managed keys while
+/// preserving all other existing keybinds, audio, resource pack, and video lines.
+pub fn apply_default_game_options(
+    game_dir: &Path,
+    defaults: &GameOptionsDefaults,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(game_dir)?;
+    let path = game_dir.join("options.txt");
+    let pairs = defaults.to_option_pairs();
+
+    let mut lines: Vec<String> = if path.is_file() {
+        std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .map(ToString::to_string)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    for (key, val) in pairs {
+        let prefix = format!("{key}:");
+        let replacement = format!("{key}:{val}");
+        if let Some(slot) = lines.iter_mut().find(|l| l.starts_with(&prefix)) {
+            *slot = replacement;
+        } else {
+            lines.push(replacement);
+        }
+    }
+
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    let tmp = game_dir.join("options.txt.tmp");
+    std::fs::write(&tmp, out)?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+/// Returns true when a server address points to an official PumpkinCraft server
+/// (`mc.pumpkinproject.my.id`, `*.pumpkinproject.my.id`, `play.pumpkincraft.net`, `*.pumpkincraft.net`,
+/// or the compile-time `DEFAULT_SERVER_PROD`).
+pub fn is_pumpkincraft_server_address(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host = if trimmed.starts_with('[') {
+        trimmed
+            .find(']')
+            .map(|end| &trimmed[1..end])
+            .unwrap_or(trimmed.as_str())
+    } else {
+        trimmed
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(trimmed.as_str())
+    };
+    let prod_host = DEFAULT_SERVER_PROD
+        .trim()
+        .to_ascii_lowercase();
+    let prod_host = prod_host
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(prod_host.as_str());
+
+    host == "mc.pumpkinproject.my.id"
+        || host == "pumpkinproject.my.id"
+        || host.ends_with(".pumpkinproject.my.id")
+        || host == "play.pumpkincraft.net"
+        || host == "pumpkincraft.net"
+        || host.ends_with(".pumpkincraft.net")
+        || (!prod_host.is_empty() && host == prod_host)
+}
+
+const PUMPKINCRAFT_RADIAL_SLOTS: &str = "key.quickActions,key.inventory,key.chat,key.advancements,key.otherPlayers,key.togglePerspective,key.screenshot,key.swapOffhand";
+const PUMPKINCRAFT_RADIAL_MARKER: &str = ".pumpkincraft_radial_seeded";
+
+/// Safely seeds a PumpkinCraft Radial Menu page at index 0 of Horizon's `horizon-controller.txt`
+/// (once per instance via `.pumpkincraft_radial_seeded`), preserving any existing controller
+/// sensitivity, deadzone, rumble, and button bindings.
+pub fn ensure_pumpkincraft_horizon_radial(game_dir: &Path) -> std::io::Result<bool> {
+    let marker = game_dir.join(PUMPKINCRAFT_RADIAL_MARKER);
+    if marker.exists() {
+        return Ok(false);
+    }
+
+    std::fs::create_dir_all(game_dir)?;
+    let path = game_dir.join("horizon-controller.txt");
+
+    if !path.is_file() {
+        let content = format!(
+            "radialLayout:1\n\
+             radial_0_label:PumpkinCraft\n\
+             radial_0_slots:{PUMPKINCRAFT_RADIAL_SLOTS}\n\
+             radial_1_preset:general\n\
+             radial_2_preset:camera\n"
+        );
+        let tmp = game_dir.join("horizon-controller.txt.tmp");
+        std::fs::write(&tmp, content)?;
+        std::fs::rename(tmp, &path)?;
+        let _ = std::fs::write(&marker, "v1\n");
+        return Ok(true);
+    }
+
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let already_has_pumpkincraft = existing.lines().any(|line| {
+        if let Some((k, v)) = line.split_once(':') {
+            k.starts_with("radial_")
+                && k.ends_with("_label")
+                && v.trim().eq_ignore_ascii_case("PumpkinCraft")
+        } else {
+            false
+        }
+    });
+    if already_has_pumpkincraft {
+        let _ = std::fs::write(&marker, "v1\n");
+        return Ok(false);
+    }
+
+    let mut non_radial_lines: Vec<String> = Vec::new();
+    let mut shifted_radial_lines: Vec<String> = Vec::new();
+    let mut has_radial_layout = false;
+    let mut has_numbered_pages = false;
+
+    for raw_line in existing.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some((key, val)) = line.split_once(':') {
+            if key == "radialLayout" {
+                has_radial_layout = true;
+                non_radial_lines.push(line.to_string());
+                continue;
+            }
+            if let Some(rest) = key.strip_prefix("radial_")
+                && let Some((idx_str, field)) = rest.split_once('_')
+                && let Ok(idx) = idx_str.parse::<usize>()
+            {
+                has_numbered_pages = true;
+                shifted_radial_lines.push(format!("radial_{}_{field}:{val}", idx + 1));
+                continue;
+            }
+        }
+        non_radial_lines.push(line.to_string());
+    }
+
+    let mut out_lines = non_radial_lines;
+    if !has_radial_layout {
+        out_lines.push("radialLayout:1".to_string());
+    }
+    out_lines.push("radial_0_label:PumpkinCraft".to_string());
+    out_lines.push(format!("radial_0_slots:{PUMPKINCRAFT_RADIAL_SLOTS}"));
+    if has_numbered_pages {
+        out_lines.extend(shifted_radial_lines);
+    } else {
+        out_lines.push("radial_1_preset:general".to_string());
+        out_lines.push("radial_2_preset:camera".to_string());
+    }
+
+    let mut content = out_lines.join("\n");
+    content.push('\n');
+    let tmp = game_dir.join("horizon-controller.txt.tmp");
+    std::fs::write(&tmp, content)?;
+    std::fs::rename(tmp, &path)?;
+    let _ = std::fs::write(&marker, "v1\n");
+    Ok(true)
+}
+
 fn default_ui_scale() -> f64 {
     1.0
 }
@@ -620,6 +923,8 @@ pub struct LauncherConfig {
     pub sound_effects: bool,
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f64,
+    #[serde(default)]
+    pub default_game_options: GameOptionsDefaults,
     pub discord_rpc: bool,
     pub discord_app_id: String,
     pub selected_instance_id: String,
@@ -643,6 +948,7 @@ impl Default for LauncherConfig {
             close_on_launch: false,
             sound_effects: true,
             ui_scale: 1.0,
+            default_game_options: GameOptionsDefaults::default(),
             discord_rpc: true,
             discord_app_id: std::env::var("PUMPKIN_DISCORD_APP_ID").unwrap_or_default(),
             selected_instance_id: DEFAULT_INSTANCE_ID.to_string(),
@@ -719,6 +1025,10 @@ impl LauncherConfig {
         Self::instance_dir(instance_id).join("mods")
     }
 
+    pub fn instance_horizon_mods_dir(instance_id: &str) -> PathBuf {
+        Self::instance_dir(instance_id).join("horizon-mods")
+    }
+
     pub fn instance_bin_dir(instance_id: &str) -> PathBuf {
         Self::instance_dir(instance_id).join("bin")
     }
@@ -757,6 +1067,14 @@ impl LauncherConfig {
 
     pub fn patch_notes_dir() -> PathBuf {
         resolve_storage().patch_notes_dir.clone()
+    }
+
+    pub fn horizon_cache_dir() -> PathBuf {
+        resolve_storage()
+            .mc_panoramas_dir
+            .parent()
+            .map(|p| p.join("horizon"))
+            .unwrap_or_else(|| resolve_storage().root_dir.join("cache").join("horizon"))
     }
 
     pub fn effective_web_url() -> String {
@@ -813,6 +1131,7 @@ impl LauncherConfig {
 
     pub fn normalize(&mut self) {
         self.ui_scale = clamp_ui_scale(self.ui_scale);
+        self.default_game_options.normalize();
         if self.microsoft_client_id.trim().is_empty()
             && let Ok(env_id) = std::env::var("PUMPKINCRAFT_MS_CLIENT_ID")
         {
@@ -1057,6 +1376,7 @@ fn migrate_legacy_config(raw: &str) -> LauncherConfig {
         close_on_launch: false,
         sound_effects: true,
         ui_scale: 1.0,
+        default_game_options: GameOptionsDefaults::default(),
         discord_rpc: true,
         discord_app_id: String::new(),
         selected_instance_id: DEFAULT_INSTANCE_ID.to_string(),
@@ -1220,8 +1540,18 @@ mod tests {
         assert_eq!(inst.name, "PumpkinCraft");
 
         inst.name = "PumpkinCraft Official".to_string();
+        inst.server_address = "play.pumpkincraft.net:25565".to_string();
         inst.normalize();
         assert_eq!(inst.name, "PumpkinCraft");
+        assert_eq!(inst.server_address, DEFAULT_SERVER_PROD);
+
+        let mut rust_inst = InstanceProfile::default_rust_pumpkincraft();
+        assert_eq!(rust_inst.name, "PumpkinCraft");
+        rust_inst.name = "PumpkinCraft Rust Edition".to_string();
+        rust_inst.server_address = "play.pumpkincraft.net".to_string();
+        rust_inst.normalize();
+        assert_eq!(rust_inst.name, "PumpkinCraft");
+        assert_eq!(rust_inst.server_address, DEFAULT_SERVER_PROD);
 
         assert_eq!(clamp_ui_scale(0.1), 0.75);
         assert_eq!(clamp_ui_scale(2.5), 1.50);
@@ -1232,5 +1562,84 @@ mod tests {
         let parsed: ModToggleItem = serde_json::from_str(legacy_mod_json).expect("legacy mod");
         assert_eq!(parsed.version_id, None);
         assert_eq!(parsed.icon_url, None);
+    }
+
+    #[test]
+    fn seeds_and_applies_default_game_options_without_clobbering() {
+        let dir = std::env::temp_dir().join(format!(
+            "pumpkincraft_options_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let defaults = GameOptionsDefaults::default();
+        assert_eq!(defaults.fov, 110);
+        assert_eq!(defaults.gui_scale, 3);
+
+        // Fresh directory gets seeded with fov:1.0 and guiScale:3
+        assert!(ensure_default_game_options(&dir, &defaults).unwrap());
+        let seeded = std::fs::read_to_string(dir.join("options.txt")).unwrap();
+        assert!(seeded.contains("fov:1.0\n"));
+        assert!(seeded.contains("guiScale:3\n"));
+        assert!(seeded.contains("autoJump:false\n"));
+        assert!(seeded.contains("tutorialStep:none\n"));
+
+        // Second call must NOT overwrite user edits
+        std::fs::write(dir.join("options.txt"), "fov:0.5\nkey_jump:key.keyboard.space\n").unwrap();
+        assert!(!ensure_default_game_options(&dir, &defaults).unwrap());
+        let kept = std::fs::read_to_string(dir.join("options.txt")).unwrap();
+        assert!(kept.contains("fov:0.5\n"));
+
+        // Explicit apply updates managed keys while preserving other lines
+        apply_default_game_options(&dir, &defaults).unwrap();
+        let merged = std::fs::read_to_string(dir.join("options.txt")).unwrap();
+        assert!(merged.contains("fov:1.0\n"));
+        assert!(merged.contains("guiScale:3\n"));
+        assert!(merged.contains("key_jump:key.keyboard.space\n"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seeds_pumpkincraft_horizon_radial_safely_and_idempotently() {
+        assert!(is_pumpkincraft_server_address("mc.pumpkinproject.my.id"));
+        assert!(is_pumpkincraft_server_address("MC.PUMPKINPROJECT.MY.ID:25565"));
+        assert!(is_pumpkincraft_server_address("play.pumpkincraft.net"));
+        assert!(!is_pumpkincraft_server_address("mc.hypixel.net"));
+        assert!(!is_pumpkincraft_server_address(""));
+
+        let dir = std::env::temp_dir().join(format!(
+            "pumpkincraft_radial_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 1. Fresh instance creates 3 pages: PumpkinCraft + general + camera
+        assert!(ensure_pumpkincraft_horizon_radial(&dir).unwrap());
+        let fresh = std::fs::read_to_string(dir.join("horizon-controller.txt")).unwrap();
+        assert!(fresh.contains("radial_0_label:PumpkinCraft\n"));
+        assert!(fresh.contains("radial_0_slots:key.quickActions,"));
+        assert!(fresh.contains("radial_1_preset:general\n"));
+        assert!(fresh.contains("radial_2_preset:camera\n"));
+
+        // 2. Second call is a no-op because marker exists (even if user deletes the page)
+        std::fs::write(dir.join("horizon-controller.txt"), "lookDeadzone:0.18\n").unwrap();
+        assert!(!ensure_pumpkincraft_horizon_radial(&dir).unwrap());
+
+        // 3. Existing controller settings without marker preserve deadzone & shift existing radial pages
+        let _ = std::fs::remove_file(dir.join(PUMPKINCRAFT_RADIAL_MARKER));
+        std::fs::write(
+            dir.join("horizon-controller.txt"),
+            "lookDeadzone:0.18\nradialLayout:1\nradial_0_preset:general\nradial_1_preset:camera\n",
+        )
+        .unwrap();
+        assert!(ensure_pumpkincraft_horizon_radial(&dir).unwrap());
+        let merged = std::fs::read_to_string(dir.join("horizon-controller.txt")).unwrap();
+        assert!(merged.contains("lookDeadzone:0.18\n"));
+        assert!(merged.contains("radial_0_label:PumpkinCraft\n"));
+        assert!(merged.contains("radial_1_preset:general\n"));
+        assert!(merged.contains("radial_2_preset:camera\n"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

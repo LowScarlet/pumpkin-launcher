@@ -868,7 +868,7 @@ export function AccountsView({
               </div>
 
               {addKind === "Offline" ? (
-                <form onSubmit={handleCreateOffline} className="space-y-3.5">
+                <form onSubmit={handleCreateOffline} className="space-y-4">
                   <div className="space-y-1.5">
                     <label className="text-stone-300 block">Username Minecraft:</label>
                     <input
@@ -881,35 +881,8 @@ export function AccountsView({
                       placeholder="Contoh: LowScarlet (3-16 karakter)"
                       className="w-full bg-stone-950 border-2 border-stone-700 px-3 py-2 text-white outline-none focus:border-[#46a832]"
                     />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label className="text-stone-300 block">Model Fallback:</label>
-                    <select
-                      value={newSkinVariant}
-                      onChange={(e) => setNewSkinVariant(e.target.value as SkinVariant)}
-                      className="w-full bg-stone-950 border-2 border-stone-700 px-2.5 py-2 text-white outline-none"
-                    >
-                      <option value="classic">Classic (Steve)</option>
-                      <option value="slim">Slim (Alex)</option>
-                    </select>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label className="text-stone-300 block">Warna Aura Kartu:</label>
-                    <div className="flex items-center gap-2">
-                      {ACCENT_SWATCHES.map((sw) => (
-                        <button
-                          key={sw.hex}
-                          type="button"
-                          onClick={() => setNewAccent(sw.hex)}
-                          className={`w-7 h-7 border-2 ${
-                            newAccent === sw.hex ? "border-white scale-110" : "border-black"
-                          }`}
-                          style={{ backgroundColor: sw.hex }}
-                          title={sw.label}
-                        />
-                      ))}
+                    <div className="text-[10px] text-stone-500">
+                      3–16 karakter • huruf, angka, atau underscore (_).
                     </div>
                   </div>
 
@@ -939,9 +912,9 @@ export function AccountsView({
                       </span>
                     ) : (
                       <span>
-                        Klik tombol di bawah untuk memulai login Microsoft Device Code. Akun akan
-                        otomatis disimpan sebagai slot Premium baru lengkap dengan skin &amp; cape
-                        asli dari Mojang.
+                        Klik tombol di bawah untuk login langsung lewat browser Microsoft tanpa
+                        perlu memasukkan kode. Akun akan otomatis disimpan sebagai slot Premium
+                        baru lengkap dengan skin &amp; cape asli dari Mojang.
                       </span>
                     )}
                   </div>
@@ -981,16 +954,30 @@ export function AccountsView({
  * and seamlessly falls back to the locally cached Mojang skin head when offline.
  */
 function SideSkinPreview({ account, isOnline }: { account: AccountProfile; isOnline: boolean }) {
-  const [fallback, setFallback] = useState(false);
+  const [providerIdx, setProviderIdx] = useState(0);
   const cachedHead = useSkinHead(account.username);
 
+  const identifier = useMemo(() => {
+    const cleanUuid = account.uuid?.replace(/-/g, "").trim();
+    if (cleanUuid && /^[0-9a-fA-F]{32}$/.test(cleanUuid)) {
+      return cleanUuid;
+    }
+    return account.username?.trim() || "Steve";
+  }, [account.uuid, account.username]);
+
+  const providers = useMemo(
+    () => [
+      `https://vzge.me/full/384/${encodeURIComponent(identifier)}`,
+      `https://mc-heads.net/body/${encodeURIComponent(identifier)}/240`,
+    ],
+    [identifier]
+  );
+
   useEffect(() => {
-    setFallback(false);
-  }, [account.username, isOnline]);
+    setProviderIdx(0);
+  }, [identifier, isOnline]);
 
-  const url = `https://mc-heads.net/body/${encodeURIComponent(account.username || "Steve")}/240`;
-
-  if (!isOnline || fallback) {
+  if (!isOnline || providerIdx >= providers.length) {
     return (
       <div className="h-[300px] flex flex-col items-center justify-center gap-3">
         <img
@@ -1005,9 +992,9 @@ function SideSkinPreview({ account, isOnline }: { account: AccountProfile; isOnl
   return (
     <div className="h-[300px] flex items-center justify-center">
       <img
-        src={url}
+        src={providers[providerIdx]}
         alt={account.username}
-        onError={() => setFallback(true)}
+        onError={() => setProviderIdx((prev) => prev + 1)}
         className="h-[268px] w-auto object-contain pixelated drop-shadow-[0_14px_22px_rgba(0,0,0,0.85)] pointer-events-none"
       />
     </div>

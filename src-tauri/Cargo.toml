@@ -1,6 +1,6 @@
 [package]
 name = "pumpkincraft-tauri"
-version = "0.2.0"
+version = "1.0.5"
 edition = "2024"
 description = "Tauri v2 native launcher for PumpkinCraft / SkyCore"
 

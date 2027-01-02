@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { AccountOnboardingView } from "./components/AccountOnboardingView";
 import { AccountsView } from "./components/AccountsView";
 import { CommunityView, prefetchDiscordWidget } from "./components/CommunityView";
+import { InstanceUpdateModal } from "./components/InstanceUpdateModal";
 import { InstancesView } from "./components/InstancesView";
 import { NewsConsoleView, type UpdatesSubTab } from "./components/NewsConsoleView";
 import { PlayView } from "./components/PlayView";
@@ -61,11 +62,31 @@ const INITIAL_SNAPSHOT: RuntimeSnapshot = {
   logs: [],
 };
 
+const LAST_EDITION_STORAGE_KEY = "pumpkin_last_edition";
+
+function readInitialEdition(): Edition {
+  try {
+    return window.localStorage.getItem(LAST_EDITION_STORAGE_KEY) === "Rust" ? "Rust" : "Java";
+  } catch {
+    return "Java";
+  }
+}
+
 export default function App() {
   const [config, setConfig] = useState<LauncherConfig | null>(null);
   const [snapshot, setSnapshot] = useState<RuntimeSnapshot>(INITIAL_SNAPSHOT);
-  const [sidebar, setSidebar] = useState<SidebarSection>("java");
-  const [lastEdition, setLastEdition] = useState<Edition>("Java");
+  const [sidebar, setSidebar] = useState<SidebarSection>(() =>
+    readInitialEdition() === "Rust" ? "rust" : "java"
+  );
+  const [lastEdition, setLastEdition] = useState<Edition>(readInitialEdition);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(LAST_EDITION_STORAGE_KEY, lastEdition);
+    } catch {
+      // ignore storage errors
+    }
+  }, [lastEdition]);
   const [editionTab, setEditionTab] = useState<EditionTab>("play");
   const [updatesTab, setUpdatesTab] = useState<UpdatesSubTab>("patch_notes");
   const [modsInstanceId, setModsInstanceId] = useState<string | null>(null);
@@ -76,6 +97,11 @@ export default function App() {
   const [updateModalDismissed, setUpdateModalDismissed] = useState(false);
   const [updatingLauncher, setUpdatingLauncher] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [instanceUpdateModal, setInstanceUpdateModal] = useState<{
+    instanceId: string;
+    targetVersion: string;
+    launchAfterUpdate: boolean;
+  } | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const lastErrorRef = useRef<string | null>(null);
 
@@ -249,8 +275,7 @@ export default function App() {
   };
 
   const switchEdition = (nextEdition: "java" | "rust") => {
-    if (nextEdition === "rust") return;
-    const ed: Edition = "Java";
+    const ed: Edition = nextEdition === "rust" ? "Rust" : "Java";
     setSidebar(nextEdition);
     setLastEdition(ed);
     setModsInstanceId(null);
@@ -262,6 +287,22 @@ export default function App() {
     }
   };
 
+  const launchDirectly = async (targetId: string, overrideCfg?: LauncherConfig) => {
+    const baseCfg = overrideCfg ?? config;
+    if (!baseCfg) return;
+    const target = baseCfg.instances.find((i) => i.id === targetId);
+    let nextCfg = baseCfg;
+    if (target) {
+      nextCfg =
+        target.edition === "Rust"
+          ? { ...baseCfg, selected_rust_instance_id: target.id }
+          : { ...baseCfg, selected_instance_id: target.id };
+      setConfig(nextCfg);
+    }
+    await api.saveConfig(nextCfg);
+    await api.launchGame(targetId);
+  };
+
   const handleLaunch = async (instanceId?: string) => {
     if (!config) return;
     const ed: Edition = sidebar === "rust" ? "Rust" : lastEdition;
@@ -269,16 +310,46 @@ export default function App() {
       ed === "Rust" ? config.selected_rust_instance_id : config.selected_instance_id;
     const targetId = instanceId ?? defaultId;
     const target = config.instances.find((i) => i.id === targetId);
-    let nextCfg = config;
-    if (target) {
-      nextCfg =
-        target.edition === "Rust"
-          ? { ...config, selected_rust_instance_id: target.id }
-          : { ...config, selected_instance_id: target.id };
-      setConfig(nextCfg);
+
+    // If launching a Java instance whose server is online on a different concrete MC version,
+    // open the Instance Update & Mod Review Modal so the player can review mods & upgrade cleanly.
+    if (
+      target &&
+      target.edition === "Java" &&
+      target.server_address.trim() &&
+      snapshot.is_online &&
+      snapshot.server_status.kind === "online" &&
+      snapshot.server_status.server_version &&
+      snapshot.server_status.server_version.trim() !== target.minecraft_version.trim()
+    ) {
+      setInstanceUpdateModal({
+        instanceId: target.id,
+        targetVersion: snapshot.server_status.server_version.trim(),
+        launchAfterUpdate: true,
+      });
+      return;
     }
+
+    await launchDirectly(targetId);
+  };
+
+  const handleApplyInstanceUpdate = async (
+    updatedInstance: InstanceProfile,
+    launchNow: boolean
+  ) => {
+    if (!config) return;
+    const nextCfg: LauncherConfig = {
+      ...config,
+      instances: config.instances.map((i) =>
+        i.id === updatedInstance.id ? updatedInstance : i
+      ),
+    };
+    setConfig(nextCfg);
     await api.saveConfig(nextCfg);
-    await api.launchGame(targetId);
+    setInstanceUpdateModal(null);
+    if (launchNow) {
+      await launchDirectly(updatedInstance.id, nextCfg);
+    }
   };
 
   const openInstancesList = () => {
@@ -409,7 +480,7 @@ export default function App() {
       ? "UPDATES & LOGS — PUMPKIN LAUNCHER"
       : "LAUNCHER SETTINGS";
   const showPumpkinMapTab =
-    sidebar === "java" && isPumpkinCraftServerAddress(activeInstance.server_address);
+    isEditionView && isPumpkinCraftServerAddress(activeInstance.server_address);
   const effectiveEditionTab: EditionTab =
     editionTab === "map" && !showPumpkinMapTab ? "play" : editionTab;
   const activeAccount = getActiveAccount(config);
@@ -500,15 +571,15 @@ export default function App() {
           />
           <SidebarNavButton
             icon="/assets/pumpkin_coin.png"
-            eyebrow="MAINTENANCE"
+            eyebrow="MINECRAFT:"
             title="Rust Edition"
-            badge="SOON"
-            disabled
+            badge="BETA"
+            badgeTone="orange"
             collapsed={sidebarCollapsed}
-            tooltip="Rust Edition sedang dalam tahap maintenance / segera hadir"
-            active={false}
+            tooltip="Minecraft Rust Edition (Horizon Native Client)"
+            active={sidebar === "rust"}
             accent="orange"
-            onClick={() => {}}
+            onClick={() => switchEdition("rust")}
           />
           <div className="my-2 mx-3.5 border-t border-[#24242b]" />
           <SidebarNavButton
@@ -832,6 +903,29 @@ export default function App() {
             snapshot={snapshot}
             isOnline={snapshot.is_online}
             installedInstanceIds={installedInstanceIds}
+            serverUpdateTarget={
+              activeInstance.edition === "Java" &&
+              activeInstance.server_address.trim() &&
+              snapshot.is_online &&
+              snapshot.server_status.kind === "online" &&
+              snapshot.server_status.server_version &&
+              snapshot.server_status.server_version.trim() !==
+                activeInstance.minecraft_version.trim()
+                ? snapshot.server_status.server_version.trim()
+                : null
+            }
+            onOpenServerUpdate={() => {
+              if (
+                snapshot.server_status.kind === "online" &&
+                snapshot.server_status.server_version
+              ) {
+                setInstanceUpdateModal({
+                  instanceId: activeInstance.id,
+                  targetVersion: snapshot.server_status.server_version.trim(),
+                  launchAfterUpdate: false,
+                });
+              }
+            }}
             onSelectInstance={selectInstance}
             onLaunch={handleLaunch}
             onStop={(pid, instanceId) => api.stopGame(pid, instanceId)}
@@ -872,6 +966,9 @@ export default function App() {
           <RustInstancesView
             config={config}
             snapshot={snapshot}
+            isOnline={snapshot.is_online}
+            modsInstanceId={modsInstanceId}
+            onOpenModsForInstance={setModsInstanceId}
             onSelectInstance={selectInstance}
             onUpdateInstance={updateInstance}
             onConfigReplaced={(next) => {
@@ -883,6 +980,7 @@ export default function App() {
             }}
             onLaunchInstance={(id) => {
               selectInstance(id);
+              setModsInstanceId(null);
               setEditionTab("play");
               handleLaunch(id);
             }}
@@ -974,6 +1072,33 @@ export default function App() {
             onDismiss={() => setUpdateModalDismissed(true)}
           />
         )}
+
+      {/* Server Version Mismatch -> Instance Update & Mod Compatibility Review Modal */}
+      {instanceUpdateModal &&
+        (() => {
+          const modalInst = config.instances.find(
+            (i) => i.id === instanceUpdateModal.instanceId
+          );
+          if (!modalInst) return null;
+          return (
+            <InstanceUpdateModal
+              instance={modalInst}
+              targetVersion={instanceUpdateModal.targetVersion}
+              launchAfterUpdate={instanceUpdateModal.launchAfterUpdate}
+              onClose={() => setInstanceUpdateModal(null)}
+              onPlayOldVersion={
+                instanceUpdateModal.launchAfterUpdate
+                  ? () => {
+                      const id = instanceUpdateModal.instanceId;
+                      setInstanceUpdateModal(null);
+                      launchDirectly(id);
+                    }
+                  : undefined
+              }
+              onApplyUpdate={handleApplyInstanceUpdate}
+            />
+          );
+        })()}
     </div>
   );
 }

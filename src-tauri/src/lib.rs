@@ -3,7 +3,9 @@
 mod backend;
 mod config;
 mod discord_rpc;
+mod horizon_mods;
 mod mods;
+mod ms_pkce;
 mod official_bg;
 mod patch_notes;
 mod rust_edition;
@@ -29,6 +31,7 @@ use config::{
     clear_ms_refresh_token_for, default_hero_backgrounds, default_mods_catalog,
     validate_offline_username,
 };
+use horizon_mods::{HorizonInstalledSummary, HorizonModItem, HorizonModVersion};
 use lighty_launcher::prelude::{AppState, InstanceControl, Loader};
 use mods::{
     FabricLoaderOption, InstalledModFile, ModCompatInfo, ModUpdateInfo, ModrinthSearchPage,
@@ -146,6 +149,22 @@ fn set_discord_screen(state: State<'_, BackendState>, screen: String) -> Result<
     }
     state.sync_discord_presence();
     Ok(())
+}
+
+#[tauri::command]
+fn apply_default_game_options_to_instance(
+    state: State<'_, BackendState>,
+    instance_id: String,
+) -> Result<(), String> {
+    let defaults = state
+        .config
+        .lock()
+        .map_err(|e| e.to_string())?
+        .default_game_options
+        .clone();
+    let dir = LauncherConfig::instance_dir(&instance_id);
+    crate::config::apply_default_game_options(&dir, &defaults)
+        .map_err(|e| format!("Gagal menerapkan options.txt: {e}"))
 }
 
 #[tauri::command]
@@ -590,10 +609,6 @@ async fn launch_game(
             .map(|i| i.edition)
             .unwrap_or(Edition::Java);
 
-        if chosen_edition == Edition::Rust {
-            return Err("Rust Edition sedang dalam maintenance / segera hadir.".to_string());
-        }
-
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -602,11 +617,14 @@ async fn launch_game(
         if let Some(inst) = guard.instances.iter_mut().find(|i| i.id == chosen_id) {
             inst.last_played_ms = Some(now_ms);
         }
-        guard.selected_instance_id = chosen_id.clone();
+        match chosen_edition {
+            Edition::Java => guard.selected_instance_id = chosen_id.clone(),
+            Edition::Rust => guard.selected_rust_instance_id = chosen_id.clone(),
+        }
         let chosen = guard
             .find_instance(&chosen_id)
             .cloned()
-            .unwrap_or_else(|| guard.active_instance().clone());
+            .unwrap_or_else(|| guard.active_instance_for(chosen_edition).clone());
         let _ = guard.save();
         let _ = app.emit(EVENT_CONFIG, guard.clone());
         (guard.clone(), chosen)
@@ -617,7 +635,11 @@ async fn launch_game(
     let rpc = Arc::clone(&state.discord_rpc);
     let bus = state.event_bus.clone();
     tauri::async_runtime::spawn(async move {
-        run_launch(app, cfg_state, inner, rpc, bus, cfg, instance).await;
+        if instance.edition == Edition::Rust {
+            rust_edition::run_rust_launch(app, cfg_state, inner, rpc, bus, cfg, instance).await;
+        } else {
+            run_launch(app, cfg_state, inner, rpc, bus, cfg, instance).await;
+        }
     });
     Ok(())
 }
@@ -1082,6 +1104,67 @@ fn delete_installed_mod(
     let dir = LauncherConfig::instance_mods_dir(&instance_id);
     mods::delete_installed_mod(&dir, &filename).map_err(|e| e.to_string())?;
     mods::list_installed_mods(&dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn fetch_horizon_mod_catalog(
+    query: Option<String>,
+    kind_filter: Option<String>,
+    limit: Option<usize>,
+    force_refresh: Option<bool>,
+) -> Result<Vec<HorizonModItem>, String> {
+    horizon_mods::search_horizon_mods(
+        query.as_deref().unwrap_or(""),
+        kind_filter.as_deref().unwrap_or("instant"),
+        limit.unwrap_or(150),
+        force_refresh.unwrap_or(false),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn install_horizon_mod(
+    instance_id: String,
+    mod_id: String,
+    version: Option<String>,
+) -> Result<HorizonModVersion, String> {
+    let dir = LauncherConfig::instance_horizon_mods_dir(&instance_id);
+    horizon_mods::install_horizon_mod_file(&dir, &mod_id, version.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_installed_horizon_mods(instance_id: String) -> Result<HorizonInstalledSummary, String> {
+    let mods_dir = LauncherConfig::instance_horizon_mods_dir(&instance_id);
+    let bin_dir = LauncherConfig::instance_bin_dir(&instance_id);
+    let files = horizon_mods::list_installed_horizon_mod_files(&mods_dir);
+    let (native_voice_bundled, native_mod_ids) = horizon_mods::inspect_bundled_native_mods(&bin_dir);
+    Ok(HorizonInstalledSummary {
+        files,
+        native_voice_bundled,
+        native_mod_ids,
+    })
+}
+
+#[tauri::command]
+fn toggle_installed_horizon_mod(
+    instance_id: String,
+    filename: String,
+    enable: bool,
+) -> Result<Vec<InstalledModFile>, String> {
+    let dir = LauncherConfig::instance_horizon_mods_dir(&instance_id);
+    horizon_mods::toggle_horizon_mod_file(&dir, &filename, enable).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_installed_horizon_mod(
+    instance_id: String,
+    filename: String,
+) -> Result<Vec<InstalledModFile>, String> {
+    let dir = LauncherConfig::instance_horizon_mods_dir(&instance_id);
+    horizon_mods::delete_horizon_mod_file(&dir, &filename).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1674,6 +1757,7 @@ fn open_folder(
         "root" => LauncherConfig::root_dir(),
         "instances" => LauncherConfig::instances_dir(),
         "mods" => LauncherConfig::instance_mods_dir(&active_id),
+        "horizon-mods" => LauncherConfig::instance_horizon_mods_dir(&active_id),
         "bin" => LauncherConfig::instance_bin_dir(&active_id),
         "screenshots" => LauncherConfig::instance_screenshots_dir(&active_id),
         "backgrounds" => LauncherConfig::instance_backgrounds_dir(&active_id),
@@ -1902,6 +1986,7 @@ pub fn run() {
             get_config,
             save_config,
             set_ui_scale,
+            apply_default_game_options_to_instance,
             reset_config,
             set_discord_screen,
             add_offline_account,
@@ -1939,6 +2024,11 @@ pub fn run() {
             list_installed_mods,
             toggle_installed_mod,
             delete_installed_mod,
+            fetch_horizon_mod_catalog,
+            install_horizon_mod,
+            list_installed_horizon_mods,
+            toggle_installed_horizon_mod,
+            delete_installed_horizon_mod,
             fetch_rust_releases,
             inspect_rust_binary,
             download_rust_release,

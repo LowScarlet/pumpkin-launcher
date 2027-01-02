@@ -92,6 +92,16 @@ export interface CreateInstanceRequest {
   rust_launch_args?: string;
 }
 
+export interface GameOptionsDefaults {
+  fov: number;
+  gui_scale: number;
+  render_distance: number;
+  max_fps: number;
+  gamma: number;
+  auto_jump: boolean;
+  skip_tutorial: boolean;
+}
+
 export interface LauncherConfig {
   auth_mode: AuthMode;
   offline_username: string;
@@ -105,6 +115,7 @@ export interface LauncherConfig {
   close_on_launch: boolean;
   sound_effects: boolean;
   ui_scale: number;
+  default_game_options: GameOptionsDefaults;
   discord_rpc: boolean;
   discord_app_id: string;
   selected_instance_id: string;
@@ -139,6 +150,7 @@ export type ServerReachability =
       players_max?: number | null;
       players_sample?: OnlinePlayerInfo[];
       favicon?: string | null;
+      server_version?: string | null;
     }
   | { kind: "offline"; error: string };
 
@@ -387,4 +399,36 @@ export interface PumpkinServerHub {
   store_url: string;
   vote_sites: VoteSiteInfo[];
   from_cache: boolean;
+}
+
+export interface HorizonModVersion {
+  version: string;
+  published: string;
+  game: string;
+  changelog: string;
+  filename: string;
+  url: string;
+  size_bytes: number;
+  sha256: string;
+}
+
+export interface HorizonModItem {
+  id: string;
+  kind: string;
+  name: string;
+  summary: string;
+  authors: string[];
+  icon_url: string | null;
+  categories: string[];
+  tags: string[];
+  downloads: number;
+  source_url: string | null;
+  instant_installable: boolean;
+  versions: HorizonModVersion[];
+}
+
+export interface HorizonInstalledSummary {
+  files: InstalledModFile[];
+  native_voice_bundled: boolean;
+  native_mod_ids: string[];
 }

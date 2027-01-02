@@ -22,18 +22,23 @@ use crate::config::{
     validate_offline_username,
 };
 use crate::discord_rpc::{
-    DiscordRpcManager, DiscordRpcStatus, PresencePayload, parse_mc_presence_log, unix_now_secs,
+    DiscordRpcManager, DiscordRpcStatus, LiveGamePresence, PresencePayload,
+    extract_custom_zone_from_log, parse_mc_presence_log, unix_now_secs,
 };
 use crate::mods::{
     check_modrinth_compat, fetch_fabric_versions, resolve_multiloader_dep_bypasses,
     sync_mod_toggles_on_disk,
 };
+use crate::ms_pkce::authenticate_microsoft_pkce;
 use crate::servers_dat::ensure_server_registered;
 use crate::skins::sync_offline_skin_resource_pack;
 
 const MAX_LOG_LINES: usize = 600;
 const EVENT_SNAPSHOT: &str = "launcher://snapshot";
 pub const EVENT_CONFIG: &str = "launcher://config";
+const PUMPKIN_PRESENCE_MOD_JAR: &[u8] = include_bytes!("../resources/pumpkin-presence.jar");
+const PUMPKIN_PRESENCE_MOD_FILENAME: &str = "pumpkin-presence.jar";
+const PUMPKIN_PRESENCE_STATE_FILE: &str = ".pumpkin-presence.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceCodePrompt {
@@ -73,6 +78,7 @@ pub enum ServerReachability {
         players_max: Option<u32>,
         players_sample: Vec<OnlinePlayerInfo>,
         favicon: Option<String>,
+        server_version: Option<String>,
     },
     Offline { error: String },
 }
@@ -114,6 +120,7 @@ pub struct BackendInner {
     pub game_started_at: Option<u64>,
     pub active_screen: String,
     pub in_game_status: Option<String>,
+    pub live_presence: Option<LiveGamePresence>,
     pub busy: bool,
     pub phase: String,
     pub progress: Option<f32>,
@@ -139,6 +146,7 @@ impl Default for BackendInner {
             game_started_at: None,
             active_screen: "play".to_string(),
             in_game_status: None,
+            live_presence: None,
             busy: false,
             phase: "Siap dijalankan".to_string(),
             progress: None,
@@ -250,33 +258,97 @@ pub fn sync_discord_presence_parts(
         LoaderMode::Vanilla => "Vanilla",
     };
 
-    let (details, state, start_timestamp, small_image, small_text) = if st.running_pid.is_some() {
-        let server_short = active_inst
-            .server_address
-            .trim()
-            .strip_suffix(":25565")
-            .unwrap_or(active_inst.server_address.trim());
-        let base_state = if let Some(ref live) = st.in_game_status {
-            live.clone()
-        } else if st.is_online && active_inst.auto_join_server && !server_short.is_empty() {
-            format!("Multiplayer • {server_short}")
+    let web_base = LauncherConfig::effective_web_url();
+    let config_server_short = active_inst
+        .server_address
+        .trim()
+        .strip_suffix(":25565")
+        .unwrap_or(active_inst.server_address.trim());
+
+    // When playing, prefer live server reported by Fabric mod / Horizon control socket
+    // so Discord IP & server icon update dynamically even if the player switches servers in-game.
+    let effective_server: String = if st.running_pid.is_some() {
+        if let Some(ref lp) = st.live_presence {
+            lp.clean_server().unwrap_or_default()
+        } else if st.in_game_status.as_deref() == Some("Di Main Menu") {
+            String::new()
         } else {
-            format!("Di Main Menu • MC {}", active_inst.minecraft_version)
+            config_server_short.to_string()
+        }
+    } else {
+        config_server_short.to_string()
+    };
+
+    let is_pumpkin_server =
+        crate::config::is_pumpkincraft_server_address(&effective_server);
+
+    // Large image: official server icon (PumpkinCraft branding icon, or public mcsrvstat icon
+    // which automatically falls back to Minecraft's default "no server icon" if a server has none).
+    let large_image = if is_pumpkin_server || effective_server.is_empty() {
+        format!("{web_base}/api/server/branding/server-icon.png")
+    } else {
+        format!("https://api.mcsrvstat.us/icon/{effective_server}")
+    };
+    let large_text = if !effective_server.is_empty() {
+        format!("{} • {effective_server}", active_inst.name)
+    } else {
+        format!("Pumpkin Launcher • {}", active_inst.name)
+    };
+
+    // Small image: player's Minecraft skin head (PumpkinCraft uses custom `/skin` endpoint with fallback)
+    let player_head_url = if is_pumpkin_server {
+        format!("{web_base}/api/launcher/skin-head/{username}")
+    } else {
+        format!("https://mc-heads.net/avatar/{username}/128")
+    };
+    let player_head_text = format!("{username} • MC {}", active_inst.minecraft_version);
+
+    let (details, state, start_timestamp, small_image, small_text) = if st.running_pid.is_some() {
+        let (playing_details, base_state) = if let Some(ref lp) = st.live_presence {
+            let det = if !effective_server.is_empty() {
+                effective_server.clone()
+            } else if let Some(ref w) = lp.world
+                && !w.trim().is_empty()
+                && !lp.is_menu()
+            {
+                w.trim().to_string()
+            } else {
+                active_inst.name.clone()
+            };
+            (det, lp.format_state())
+        } else {
+            let sta = if let Some(ref live) = st.in_game_status {
+                live.clone()
+            } else if st.is_online && active_inst.auto_join_server && !effective_server.is_empty() {
+                "Berada di Overworld".to_string()
+            } else {
+                "Di Main Menu".to_string()
+            };
+            let det = if !effective_server.is_empty() {
+                effective_server.clone()
+            } else {
+                active_inst.name.clone()
+            };
+            (det, sta)
         };
         (
-            format!("Bermain {}", active_inst.name),
-            format!("{base_state} • {username}"),
+            playing_details,
+            base_state,
             st.game_started_at.unwrap_or(st.launcher_started_at),
-            Some("mc_icon".to_string()),
-            Some(format!("MC {} • {loader_label}", active_inst.minecraft_version)),
+            Some(player_head_url),
+            Some(player_head_text),
         )
     } else if st.busy {
         (
-            format!("Menyiapkan {}", active_inst.name),
+            if !effective_server.is_empty() {
+                effective_server.clone()
+            } else {
+                active_inst.name.clone()
+            },
             st.phase.clone(),
             st.launcher_started_at,
-            Some("mc_icon".to_string()),
-            Some(format!("MC {} • {loader_label}", active_inst.minecraft_version)),
+            Some(player_head_url),
+            Some(player_head_text),
         )
     } else {
         let (det, sta) = match st.active_screen.as_str() {
@@ -313,7 +385,11 @@ pub fn sync_discord_presence_parts(
                 "Pumpkin Launcher".to_string(),
             ),
             _ => (
-                "Di Pumpkin Launcher".to_string(),
+                if !effective_server.is_empty() {
+                    effective_server.clone()
+                } else {
+                    "Di Pumpkin Launcher".to_string()
+                },
                 if !st.is_online {
                     format!("Mode Offline • {}", active_inst.name)
                 } else {
@@ -328,8 +404,8 @@ pub fn sync_discord_presence_parts(
             det,
             sta,
             st.launcher_started_at,
-            None,
-            None,
+            Some(player_head_url),
+            Some(player_head_text),
         )
     };
 
@@ -339,8 +415,8 @@ pub fn sync_discord_presence_parts(
         details,
         state,
         start_timestamp,
-        large_image: "pumpkin_logo".to_string(),
-        large_text: format!("Pumpkin Launcher • {}", active_inst.name),
+        large_image,
+        large_text,
         small_image,
         small_text,
     });
@@ -481,28 +557,50 @@ pub async fn run_ms_device_login(
         s.busy = true;
         s.last_error = None;
         s.device_code = None;
-        s.phase = "Meminta kode login Microsoft...".to_string();
-        s.push_log("[Auth] Memulai Microsoft Device Code Flow...");
+        s.phase = "Membuka browser untuk login Microsoft...".to_string();
+        s.push_log("[Auth] Memulai Microsoft OAuth 2.0 PKCE (1-klik browser login)...");
     }
     emit_inner_snapshot(&inner, &app);
 
-    let mut auth = MicrosoftAuth::new(client_id).with_keyring(KEYRING_SERVICE);
-    let cb_inner = Arc::clone(&inner);
-    let cb_app = app.clone();
-    auth.set_device_code_callback(move |code, url| {
-        if let Ok(mut s) = cb_inner.lock() {
-            s.device_code = Some(DeviceCodePrompt {
-                user_code: code.to_string(),
-                verification_uri: url.to_string(),
-            });
-            s.phase = format!("Masukkan kode {code} di browser Microsoft");
-            s.push_log(format!("[Auth] Buka {url} dan masukkan kode: {code}"));
+    let pkce_inner = Arc::clone(&inner);
+    let pkce_app = app.clone();
+    let refresh_res = authenticate_microsoft_pkce(client_id, move |auth_url| {
+        if let Ok(mut s) = pkce_inner.lock() {
+            s.phase = "Menunggu konfirmasi login di browser Microsoft...".to_string();
+            s.push_log("[Auth] Browser dibuka — silakan selesaikan login Microsoft di browser.");
         }
-        open_url_in_browser(url);
-        emit_inner_snapshot(&cb_inner, &cb_app);
-    });
+        emit_inner_snapshot(&pkce_inner, &pkce_app);
+        open_url_in_browser(auth_url);
+    })
+    .await;
 
-    let result = auth.authenticate(Some(&event_bus)).await;
+    let refresh_secret = match refresh_res {
+        Ok(secret) => {
+            restore_main_window(&app);
+            if let Ok(mut s) = inner.lock() {
+                s.phase = "Memverifikasi profil Xbox & Minecraft...".to_string();
+                s.push_log("[Auth] Callback browser diterima, menukar token Xbox & Minecraft...");
+            }
+            emit_inner_snapshot(&inner, &app);
+            secret
+        }
+        Err(err) => {
+            if let Ok(mut s) = inner.lock() {
+                s.busy = false;
+                s.device_code = None;
+                s.last_error = Some(format!("Login Microsoft gagal: {err}"));
+                s.phase = "Login Microsoft gagal".to_string();
+                s.push_log(format!("[Auth] Error PKCE: {err}"));
+            }
+            emit_inner_snapshot(&inner, &app);
+            return;
+        }
+    };
+
+    let mut auth = MicrosoftAuth::new(client_id).with_keyring(KEYRING_SERVICE);
+    let result = auth
+        .authenticate_with_refresh_token(&refresh_secret, Some(&event_bus))
+        .await;
     match result {
         Ok(profile) => {
             let assigned_id = if let Ok(mut cfg) = config_state.lock() {
@@ -631,6 +729,7 @@ pub async fn run_server_ping(
                 players_max: slp.as_ref().and_then(|info| info.players_max),
                 players_sample,
                 favicon,
+                server_version: slp.as_ref().and_then(|info| info.server_version.clone()),
             }
         }
         Ok(Err(err)) => {
@@ -874,6 +973,37 @@ pub async fn run_launch(
         }
     };
     let server_target = normalize_server_addr(&instance.server_address);
+
+    // 2a. Seed default in-game `options.txt` (FOV, GUI Scale, Render Distance, etc.) on fresh instances
+    if let Ok(true) =
+        crate::config::ensure_default_game_options(&instance_dir, &config.default_game_options)
+        && let Ok(mut s) = inner.lock()
+    {
+        s.push_log(format!(
+            "[Options] options.txt default dibuat untuk instances/{} (FOV {}, GUI Scale {})",
+            instance.id, config.default_game_options.fov, config.default_game_options.gui_scale
+        ));
+    }
+
+    // 2a-bis. Auto-bundle `pumpkin-presence.jar` into Fabric instances & start live presence poller
+    let _ = std::fs::remove_file(instance_dir.join(PUMPKIN_PRESENCE_STATE_FILE));
+    if instance.loader_mode == LoaderMode::Fabric {
+        let _ = std::fs::create_dir_all(&mods_dir);
+        let target_mod = mods_dir.join(PUMPKIN_PRESENCE_MOD_FILENAME);
+        let needs_write = std::fs::metadata(&target_mod)
+            .map(|m| m.len() != PUMPKIN_PRESENCE_MOD_JAR.len() as u64)
+            .unwrap_or(true);
+        if needs_write {
+            let _ = std::fs::write(&target_mod, PUMPKIN_PRESENCE_MOD_JAR);
+        }
+        spawn_java_presence_poller(
+            instance_dir.join(PUMPKIN_PRESENCE_STATE_FILE),
+            instance.id.clone(),
+            Arc::clone(&config_state),
+            Arc::clone(&inner),
+            Arc::clone(&discord_rpc),
+        );
+    }
 
     // 2b. Sync offline skin Resource Pack (`PumpkinSkinCache.zip`):
     // Enable ONLY when offline (No Internet) OR Singleplayer (no server address);
@@ -1892,6 +2022,59 @@ struct MinecraftSlpInfo {
     players_max: Option<u32>,
     players_sample: Vec<OnlinePlayerInfo>,
     favicon: Option<String>,
+    server_version: Option<String>,
+}
+
+/// Extracts a single concrete Minecraft release version (e.g. `"26.4.1"` from `"Paper 26.4.1"`
+/// or `"1.21.4"` from `"Purpur 1.21.4"`). Returns `None` for multi-version proxies/ranges
+/// like `"1.8-1.21"` or `"Velocity 1.7.2-1.21.4"` so multi-version hubs never nag players.
+fn extract_single_mc_version(raw: &str) -> Option<String> {
+    let cleaned = strip_legacy_mc_codes(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Reject obvious multi-version ranges (e.g. "1.8-1.21", "1.8.x - 1.21.x", "1.20/1.21")
+    if trimmed.contains('-')
+        || trimmed.contains('~')
+        || trimmed.contains('/')
+        || trimmed.contains('x')
+        || trimmed.contains('X')
+        || trimmed.contains('*')
+    {
+        return None;
+    }
+    let mut found: Vec<String> = Vec::new();
+    for token in trimmed.split(|c: char| !c.is_ascii_digit() && c != '.') {
+        let t = token.trim_matches('.');
+        if t.is_empty() || !t.contains('.') {
+            continue;
+        }
+        let parts: Vec<&str> = t.split('.').collect();
+        if (parts.len() == 2 || parts.len() == 3)
+            && parts.iter().all(|p| !p.is_empty() && p.len() <= 4 && p.chars().all(|c| c.is_ascii_digit()))
+        {
+            found.push(t.to_string());
+        }
+    }
+    if found.len() == 1 {
+        found.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn strip_legacy_mc_codes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '§' {
+            let _ = chars.next();
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn is_valid_online_player_name(raw: &str) -> bool {
@@ -2183,6 +2366,11 @@ async fn query_minecraft_slp(
         .get("favicon")
         .and_then(|v| v.as_str())
         .and_then(sanitize_server_favicon);
+    let server_version = root
+        .get("version")
+        .and_then(|v| v.get("name"))
+        .and_then(|n| n.as_str())
+        .and_then(extract_single_mc_version);
 
     Ok(MinecraftSlpInfo {
         motd,
@@ -2190,6 +2378,7 @@ async fn query_minecraft_slp(
         players_max,
         players_sample,
         favicon,
+        server_version,
     })
 }
 
@@ -2251,8 +2440,13 @@ pub fn extract_motd_text(val: &serde_json::Value) -> Option<String> {
 pub fn open_url_in_browser(url: &str) {
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("cmd")
-            .args(["/c", "start", "", url])
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        // Use rundll32 url.dll,FileProtocolHandler instead of `cmd /c start` so `&` query
+        // separators in OAuth URLs are never truncated by cmd.exe.
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
     #[cfg(not(target_os = "windows"))]
@@ -2438,6 +2632,7 @@ fn handle_library_event(
                 s.running_edition = None;
                 s.game_started_at = None;
                 s.in_game_status = None;
+                s.live_presence = None;
                 presence_changed = true;
             }
             let code_label = ev
@@ -2474,6 +2669,19 @@ fn handle_library_event(
                     s.in_game_status = Some(live_status);
                     presence_changed = true;
                 }
+                if let Some(zone) = extract_custom_zone_from_log(&ev.line)
+                    && let Some(ref mut lp) = s.live_presence
+                {
+                    let next_zone = if zone == "Berada di Overworld" {
+                        None
+                    } else {
+                        Some(zone)
+                    };
+                    if lp.custom_zone != next_zone {
+                        lp.custom_zone = next_zone;
+                        presence_changed = true;
+                    }
+                }
             }
             s.push_log(format!("{prefix} {}", ev.line));
         }
@@ -2482,13 +2690,90 @@ fn handle_library_event(
     presence_changed
 }
 
+fn spawn_java_presence_poller(
+    state_file: PathBuf,
+    instance_id: String,
+    config_state: Arc<Mutex<LauncherConfig>>,
+    inner: Arc<Mutex<BackendInner>>,
+    discord_rpc: Arc<Mutex<Option<Arc<DiscordRpcManager>>>>,
+) {
+    tauri::async_runtime::spawn(async move {
+        let mut last_raw = String::new();
+        // Wait up to 90s for game to launch, then keep polling while this instance is running.
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let active = inner
+                .lock()
+                .map(|s| s.running_instance_id.as_deref() == Some(instance_id.as_str()))
+                .unwrap_or(false);
+            if !active {
+                return;
+            }
+            if inner.lock().map(|s| s.running_pid.is_some()).unwrap_or(false) {
+                break;
+            }
+        }
+
+        loop {
+            let still_running = inner
+                .lock()
+                .map(|s| {
+                    s.running_pid.is_some()
+                        && s.running_instance_id.as_deref() == Some(instance_id.as_str())
+                })
+                .unwrap_or(false);
+            if !still_running {
+                let _ = std::fs::remove_file(&state_file);
+                return;
+            }
+
+            if let Ok(raw) = std::fs::read_to_string(&state_file)
+                && raw != last_raw
+                && let Ok(mut parsed) = serde_json::from_str::<LiveGamePresence>(&raw)
+            {
+                last_raw = raw;
+                let mut changed = false;
+                if let Ok(mut s) = inner.lock() {
+                    // Preserve PumpkinCraft custom chat zone while staying in the same dimension & server
+                    if let Some(ref prev) = s.live_presence
+                        && !parsed.is_menu()
+                        && prev.dimension == parsed.dimension
+                        && prev.server == parsed.server
+                    {
+                        parsed.custom_zone = prev.custom_zone.clone();
+                    }
+                    if s.live_presence.as_ref() != Some(&parsed) {
+                        s.live_presence = Some(parsed);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    sync_discord_presence_parts(&config_state, &inner, &discord_rpc);
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_motd_text, extract_slp_players_sample, normalize_server_addr, parse_doh_srv_json,
-        parse_raw_server_addr, read_varint_slice, should_lookup_minecraft_srv, split_host_port,
-        write_varint,
+        extract_motd_text, extract_single_mc_version, extract_slp_players_sample,
+        normalize_server_addr, parse_doh_srv_json, parse_raw_server_addr, read_varint_slice,
+        should_lookup_minecraft_srv, split_host_port, write_varint,
     };
+
+    #[test]
+    fn extracts_single_server_mc_version_and_ignores_ranges() {
+        assert_eq!(extract_single_mc_version("Paper 26.4.1").as_deref(), Some("26.4.1"));
+        assert_eq!(extract_single_mc_version("26.4.1").as_deref(), Some("26.4.1"));
+        assert_eq!(extract_single_mc_version("§aPurpur 1.21.4").as_deref(), Some("1.21.4"));
+        assert_eq!(extract_single_mc_version("Requires MC 1.8 / 1.21"), None);
+        assert_eq!(extract_single_mc_version("Velocity 1.7.2-1.21.4"), None);
+        assert_eq!(extract_single_mc_version("BungeeCord 1.8.x-1.21.x"), None);
+    }
 
     #[test]
     fn parses_doh_srv_json_with_priority_weight_and_trailing_dot() {

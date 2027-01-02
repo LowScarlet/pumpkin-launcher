@@ -74,6 +74,40 @@ pub fn ensure_server_registered(
         if *elem_tag != TAG_COMPOUND && items.is_empty() {
             *elem_tag = TAG_COMPOUND;
         }
+        // When registering the default PumpkinCraft server, prune legacy `play.pumpkincraft.net`
+        // or stale same-name entries pointing to a different address (e.g. raw SRV host:port).
+        if server_name.eq_ignore_ascii_case("PumpkinCraft") {
+            let before_len = items.len();
+            items.retain(|item| {
+                let NbtValue::Compound(fields) = item else {
+                    return true;
+                };
+                let existing_ip = fields.iter().find_map(|(k, v)| match (k.as_str(), v) {
+                    ("ip", NbtValue::String(s)) => Some(s.as_str()),
+                    _ => None,
+                });
+                let existing_name = fields.iter().find_map(|(k, v)| match (k.as_str(), v) {
+                    ("name", NbtValue::String(s)) => Some(s.as_str()),
+                    _ => None,
+                });
+                if let Some(ip) = existing_ip
+                    && same_server_ip(ip, "play.pumpkincraft.net")
+                    && !same_server_ip(target_ip, "play.pumpkincraft.net")
+                {
+                    return false;
+                }
+                if let (Some(name), Some(ip)) = (existing_name, existing_ip)
+                    && name.eq_ignore_ascii_case("PumpkinCraft")
+                    && !same_server_ip(ip, target_ip)
+                {
+                    return false;
+                }
+                true
+            });
+            if items.len() != before_len {
+                updated = true;
+            }
+        }
         let already_exists = items.iter().any(|item| match item {
             NbtValue::Compound(fields) => fields.iter().any(|(k, v)| {
                 k == "ip"
@@ -332,12 +366,18 @@ mod tests {
 
         // Seed an existing user server
         assert!(ensure_server_registered(&dir, "Other Server", "play.other.net").unwrap());
-        // Prepend PumpkinCraft
+        // Prepend legacy PumpkinCraft, then migrate to mc.pumpkinproject.my.id
         assert!(
             ensure_server_registered(&dir, "PumpkinCraft", "play.pumpkincraft.net:25565").unwrap()
         );
+        assert!(
+            ensure_server_registered(&dir, "PumpkinCraft", "mc.pumpkinproject.my.id").unwrap()
+        );
         // Second call with equivalent default port should be a no-op
-        assert!(!ensure_server_registered(&dir, "PumpkinCraft", "play.pumpkincraft.net").unwrap());
+        assert!(
+            !ensure_server_registered(&dir, "PumpkinCraft", "mc.pumpkinproject.my.id:25565")
+                .unwrap()
+        );
 
         let bytes = std::fs::read(dir.join("servers.dat")).unwrap();
         let mut cursor = Cursor::new(&bytes);
