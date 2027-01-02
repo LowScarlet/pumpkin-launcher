@@ -1927,6 +1927,13 @@ fn open_path(path: &Path) {
     }
 }
 
+#[cfg(target_os = "windows")]
+const WINDOWS_WEBVIEW_ARGS: &str = "--disable-background-networking --disable-features=msSmartScreenProtection,Translate,OptimizationHints,MediaRouter --renderer-process-limit=1 --js-flags=--max-old-space-size=160";
+
+const ATLAS_LOGIN_URL: &str = "https://www.pumpkinproject.my.id/auth/login?next=/map";
+const ATLAS_MAP_URL: &str = "https://map.pumpkinproject.my.id/";
+const EVENT_ATLAS_LOGIN_UPDATED: &str = "launcher://atlas-login-updated";
+
 #[cfg(any(target_os = "windows", test))]
 fn is_allowed_main_window_url(url: &tauri::Url) -> bool {
     match url.scheme() {
@@ -1945,6 +1952,90 @@ fn is_allowed_main_window_url(url: &tauri::Url) -> bool {
         }
         _ => false,
     }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_pumpkin_atlas_url(url: &tauri::Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    match url.host_str().map(|h| h.to_ascii_lowercase()) {
+        Some(host) => host == "pumpkinproject.my.id" || host.ends_with(".pumpkinproject.my.id"),
+        None => false,
+    }
+}
+
+fn open_atlas_window(app: &AppHandle, target_url: tauri::Url) {
+    if let Some(existing) = app.get_webview_window("atlas-login") {
+        let _ = existing.navigate(target_url);
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return;
+    }
+
+    let webview_dir = LauncherConfig::webview_dir();
+    let _ = std::fs::create_dir_all(&webview_dir);
+    let saw_oauth = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_oauth_nav = Arc::clone(&saw_oauth);
+    let nav_app = app.clone();
+
+    let mut builder =
+        WebviewWindowBuilder::new(app, "atlas-login", WebviewUrl::External(target_url))
+            .title("World Atlas — Pumpkin Project")
+            .inner_size(980.0, 700.0)
+            .min_inner_size(480.0, 560.0)
+            .center()
+            .resizable(true)
+            .data_directory(webview_dir)
+            .on_navigation(move |url| {
+                let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+                let path = url.path();
+                if host.ends_with("discord.com")
+                    || host.ends_with("discordapp.com")
+                    || ((host == "pumpkinproject.my.id"
+                        || host.ends_with(".pumpkinproject.my.id"))
+                        && path.starts_with("/auth"))
+                {
+                    saw_oauth_nav.store(true, std::sync::atomic::Ordering::Relaxed);
+                } else if saw_oauth_nav.load(std::sync::atomic::Ordering::Relaxed)
+                    && (host == "pumpkinproject.my.id" || host == "www.pumpkinproject.my.id")
+                    && (path.is_empty() || path == "/")
+                {
+                    saw_oauth_nav.store(false, std::sync::atomic::Ordering::Relaxed);
+                    let redirect_app = nav_app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(w) = redirect_app.get_webview_window("atlas-login")
+                            && let Ok(map_url) = tauri::Url::parse(ATLAS_MAP_URL)
+                        {
+                            let _ = w.navigate(map_url);
+                        }
+                    });
+                    return false;
+                }
+                true
+            });
+
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.additional_browser_args(WINDOWS_WEBVIEW_ARGS);
+    }
+
+    if let Ok(win) = builder.build() {
+        let emit_app = app.clone();
+        win.on_window_event(move |ev| {
+            if matches!(ev, tauri::WindowEvent::Destroyed) {
+                let _ = emit_app.emit(EVENT_ATLAS_LOGIN_UPDATED, ());
+            }
+        });
+    }
+}
+
+#[tauri::command]
+fn open_atlas_login(app: AppHandle) -> Result<(), String> {
+    let url = tauri::Url::parse(ATLAS_LOGIN_URL).map_err(|e| e.to_string())?;
+    open_atlas_window(&app, url);
+    Ok(())
 }
 
 pub fn run() {
@@ -1967,6 +2058,7 @@ pub fn run() {
         .setup(move |app| {
             let webview_dir = LauncherConfig::webview_dir();
             let _ = std::fs::create_dir_all(&webview_dir);
+            let nav_handle = app.handle().clone();
             let mut win_builder =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                     .title("Pumpkin Launcher")
@@ -1984,9 +2076,16 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             {
                 win_builder = win_builder
-                    .on_navigation(|url| {
+                    .on_navigation(move |url| {
                         if is_allowed_main_window_url(url) {
                             true
+                        } else if is_pumpkin_atlas_url(url) {
+                            let app_clone = nav_handle.clone();
+                            let target = url.clone();
+                            tauri::async_runtime::spawn(async move {
+                                open_atlas_window(&app_clone, target);
+                            });
+                            false
                         } else {
                             if matches!(url.scheme(), "http" | "https") {
                                 open_url_in_browser(url.as_str());
@@ -1994,9 +2093,7 @@ pub fn run() {
                             false
                         }
                     })
-                    .additional_browser_args(
-                        "--disable-background-networking --disable-features=msSmartScreenProtection,Translate,OptimizationHints,MediaRouter --renderer-process-limit=1 --js-flags=--max-old-space-size=160",
-                    );
+                    .additional_browser_args(WINDOWS_WEBVIEW_ARGS);
             }
             let main_win = win_builder.build()?;
             let _ = main_win.set_zoom(config.ui_scale);
@@ -2234,6 +2331,7 @@ pub fn run() {
             fetch_minecraft_textures,
             open_folder,
             open_external_url,
+            open_atlas_login,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -2241,7 +2339,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::is_allowed_main_window_url;
+    use super::{is_allowed_main_window_url, is_pumpkin_atlas_url};
 
     #[test]
     fn allows_launcher_origins_and_blocks_external_sites() {
@@ -2266,5 +2364,15 @@ mod tests {
             let url = tauri::Url::parse(raw).unwrap();
             assert!(!is_allowed_main_window_url(&url), "should block {raw}");
         }
+
+        assert!(is_pumpkin_atlas_url(
+            &tauri::Url::parse("https://www.pumpkinproject.my.id/auth/login?next=/map").unwrap()
+        ));
+        assert!(is_pumpkin_atlas_url(
+            &tauri::Url::parse("https://map.pumpkinproject.my.id/").unwrap()
+        ));
+        assert!(!is_pumpkin_atlas_url(
+            &tauri::Url::parse("https://evil-pumpkinproject.my.id/").unwrap()
+        ));
     }
 }

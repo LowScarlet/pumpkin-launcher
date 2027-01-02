@@ -1,5 +1,6 @@
-import { ExternalLink, RefreshCw, WifiOff } from "lucide-react";
-import { useState } from "react";
+import { ExternalLink, LogIn, RefreshCw, WifiOff } from "lucide-react";
+import { useEffect, useState } from "react";
+import { api } from "../lib/api";
 
 const WORLD_MAP_URL = "https://map.pumpkinproject.my.id/";
 
@@ -21,6 +22,19 @@ export function WorldMapView({
     setLoaded(false);
     setReloadNonce((n) => n + 1);
   };
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void api.onAtlasLoginUpdated(() => {
+      setLoaded(false);
+      setReloadNonce((n) => n + 1);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   if (!isOnline) {
     return (
@@ -67,6 +81,15 @@ export function WorldMapView({
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
+            onClick={() => void api.openAtlasLogin()}
+            title="Login World Atlas di jendela terpisah (tidak menutup launcher)"
+            className="px-2.5 py-1.5 bg-[#212124] hover:bg-[#2c2c31] border border-emerald-700/70 text-[11px] text-emerald-300 inline-flex items-center gap-1.5 transition-colors"
+          >
+            <LogIn className="w-3.5 h-3.5" />
+            <span>Login Atlas</span>
+          </button>
+          <button
+            type="button"
             onClick={handleRefresh}
             title="Muat ulang / kembali ke peta utama"
             className="px-2.5 py-1.5 bg-[#212124] hover:bg-[#2c2c31] border border-stone-700 text-[11px] text-stone-200 inline-flex items-center gap-1.5 transition-colors"
@@ -107,7 +130,7 @@ export function WorldMapView({
           src={WORLD_MAP_URL}
           title="Pumpkincraft Live Map"
           onLoad={() => setLoaded(true)}
-          sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox"
+          sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-top-navigation-by-user-activation"
           className="block w-full h-full border-0 bg-[#0b0b0d]"
           allowFullScreen
         />

@@ -309,6 +309,9 @@ export const api = {
     instanceId?: string
   ) => invoke<void>("open_folder", { kind, instanceId: instanceId ?? null }),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
+  openAtlasLogin: () => invoke<void>("open_atlas_login"),
+  onAtlasLoginUpdated: (cb: () => void): Promise<UnlistenFn> =>
+    listen<void>("launcher://atlas-login-updated", () => cb()),
   onSnapshot: (cb: (snap: RuntimeSnapshot) => void): Promise<UnlistenFn> =>
     listen<RuntimeSnapshot>("launcher://snapshot", (ev) => cb(ev.payload)),
   onConfig: (cb: (cfg: LauncherConfig) => void): Promise<UnlistenFn> =>
